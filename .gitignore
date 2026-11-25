@@ -4,6 +4,8 @@ node_modules/
 # === Сборка ===
 dist/
 
+public/
+
 # === Emscripten-генерация ===
 src/wasm/*.js
 src/wasm/*.wasm
@@ -59,3 +61,5 @@ CLAUDE.private.md
 .rooignore
 .bolt/
 .v0/
+
+/docs/

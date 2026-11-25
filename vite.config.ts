@@ -2,6 +2,8 @@ import { defineConfig, type Plugin } from "vite";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { systemMonitor } from "./server/system-monitor.js";
+import { isNativeWorkspacePath, nativeStream, nativeWorkspaceDir } from "./server/native-stream.js";
+import { BROWSER_CSV_MAX_BYTES, LARGE_CSV_BROWSER_MESSAGE } from "./src/lib/csv-limits.js";
 
 function siftDevExtras(): Plugin {
   return {
@@ -93,7 +95,13 @@ function siftDevExtras(): Plugin {
         }
 
         try {
-          const entries = await fs.readdir(absolute, { withFileTypes: true });
+          const actual = await fs.realpath(absolute);
+          if (isNativeWorkspacePath(server.config.root, actual)) {
+            res.statusCode = 403;
+            res.end("Access denied");
+            return;
+          }
+          const entries = await fs.readdir(actual, { withFileTypes: true });
 
           const IGNORED_DIRS = new Set([
             "node_modules",
@@ -180,9 +188,21 @@ function siftDevExtras(): Plugin {
         }
 
         try {
-          const data = await fs.readFile(absolute);
+          const actual = await fs.realpath(absolute);
+          if (isNativeWorkspacePath(server.config.root, actual)) {
+            res.statusCode = 403;
+            res.end("Access denied");
+            return;
+          }
           const name = path.basename(absolute);
           const ext = name.split(".").pop()?.toLowerCase() ?? "";
+          if (ext === "csv" && (await fs.stat(actual)).size > BROWSER_CSV_MAX_BYTES) {
+            res.statusCode = 413;
+            res.setHeader("Content-Type", "text/plain; charset=utf-8");
+            res.end(LARGE_CSV_BROWSER_MESSAGE);
+            return;
+          }
+          const data = await fs.readFile(actual);
 
           const mime =
             ext === "csv"
@@ -207,12 +227,14 @@ function siftDevExtras(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [siftDevExtras(), systemMonitor()],
+  plugins: [siftDevExtras(), systemMonitor(), nativeStream()],
+  build: { copyPublicDir: false },
 
   server: {
     // Явно фиксируем: dev-сервер не открывает браузер сам.
     // Иначе на Windows окно Edge выводится на передний план.
     open: false,
+    fs: { deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/" + nativeWorkspaceDir + "/**"] },
     watch: {
       ignored: ["**/public/datasets/**"],
     },

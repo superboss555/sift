@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" sizes="64x64" href="./src/assets/sift-icon.png" />
     <title>SIFT — Прогрессивная визуализация больших данных</title>
   </head>
   <body style="height: 100%; margin: 0">
@@ -17,12 +18,9 @@
       <!-- Единая зона загрузки -->
       <div id="drop-zone">
         <div class="drop-icon">📂</div>
-        <p class="drop-title">Перетащите файл сюда</p>
+        <p class="drop-title">Открыть файл из Проводника</p>
         <p class="drop-sub">
-          или <span class="drop-action">нажмите для выбора</span>
-        </p>
-        <p class="drop-sub">
-          или вставьте через <kbd>Ctrl</kbd> + <kbd>V</kbd>
+          <span class="drop-action">Нажмите для выбора файла</span>
         </p>
         <p class="drop-formats">Поддерживаются: .csv, .xlsx, .xls</p>
         <input
@@ -37,6 +35,7 @@
       <button id="load-from-project-btn" class="load-from-project-btn">
         📁 Открыть датасет из проекта
       </button>
+
 
       <!-- Полоса текущего файла -->
       <div id="current-file-bar" class="current-file-bar">
@@ -121,47 +120,33 @@
           class="toolbar-progress"
           id="toolbar-progress"
           style="display: none"
+          title="Все запущенные карточки на всех листах, включая завершённые. Для потокового CSV прогресс считается по сумме прочитанных байтов всех расчётов."
         >
-          <span class="toolbar-progress-icon">⏱</span>
-          <span class="toolbar-progress-time" id="toolbar-progress-time"
-            >0 мс</span
-          >
-          <div class="toolbar-progress-bar-wrap">
-            <div class="toolbar-progress-bar" id="toolbar-progress-bar"></div>
+          <div class="toolbar-progress-label">
+            <strong>Общий прогресс</strong>
+            <span id="toolbar-progress-count"></span>
           </div>
           <span class="toolbar-progress-pct" id="toolbar-progress-pct">0%</span>
+          <progress class="chart-progress-track" id="toolbar-progress-bar" max="100" value="0"
+            aria-label="Общий прогресс обработки на всех листах"></progress>
         </div>
+
+        <button type="button" id="recalculate-finished" class="toolbar-btn" disabled
+          title="Пересчитать готовые диаграммы на всех листах">Пересчитать готовые</button>
 
         <div class="toolbar-spacer"></div>
 
         <button type="button" id="system-monitor-link" class="toolbar-system" aria-controls="page-monitor"
            title="Мониторинг системы">
-          <span class="toolbar-system-name">Система</span>
+          <span class="toolbar-system-name">Система и мощность · <span id="native-power-label">Авто</span></span>
           <span class="toolbar-system-metric">CPU <strong data-system-cpu>—</strong></span>
           <span class="toolbar-system-metric">Память <strong data-system-ram>—</strong></span>
           <span class="toolbar-system-metric toolbar-system-extra">GPU <strong data-system-gpu>—</strong></span>
           <span class="toolbar-system-metric toolbar-system-extra">Диск <strong data-system-disk>—</strong></span>
         </button>
 
-        <div class="toolbar-group">
-          <span class="toolbar-label">Обработка:</span>
-          <button class="toolbar-btn icon-only" id="steer-pause" title="Пауза">
-            ⏸
-          </button>
-          <button
-            class="toolbar-btn icon-only"
-            id="steer-slower"
-            title="Замедлить"
-          >
-            ◀
-          </button>
-          <button
-            class="toolbar-btn icon-only"
-            id="steer-faster"
-            title="Ускорить"
-          >
-            ▶
-          </button>
+        <div class="toolbar-group" id="native-work-controls" hidden>
+          <button type="button" class="toolbar-btn icon-only" id="steer-pause" title="Пауза">⏸</button>
         </div>
 
         <div class="toolbar-divider"></div>
@@ -325,8 +310,133 @@
         <time id="system-time"></time>
       </div>
     </header>
-
     <main class="system-main">
+    <form id="native-power-form" class="native-power-form" data-mode="auto">
+      <section id="native-power-settings" class="system-card system-power" aria-labelledby="native-power-title">
+        <div class="system-power-header">
+          <div>
+            <h2 id="native-power-title">Мощность ядра CSV</h2>
+            <p class="system-help" id="native-mode-help">В авторежиме параметры определяет ядро.</p>
+          </div>
+          <div class="system-mode-field system-setting">
+            <div class="system-setting-label"><label for="power-mode">Режим</label><button type="button" class="info-icon system-setting-help" aria-label="Справка о настройке «Режим»" data-tooltip="В авто ядро ориентируется на 80% загрузки ЦП, ОЗУ и диска. В ручном режиме вы задаёте пределы. Предохранитель ЦП отдельно реагирует на устойчивую загрузку от 97% в обоих режимах.">?</button></div>
+            <select id="power-mode" name="mode"><option value="auto">Авто</option><option value="manual">Ручной</option></select>
+          </div>
+        </div>
+        <div id="native-manual-controls" class="system-power-grid">
+          <div class="system-setting">
+            <div class="system-setting-label"><label for="power-workers">Квота потоков агрегации</label><button type="button" class="info-icon system-setting-help" aria-label="Справка о настройке «Квота потоков агрегации»" data-tooltip="Общая квота агрегации. Когда расчётов больше квоты, каждый сохраняет один рабочий слот и получает паузы между пакетами. Windows делит время логических процессоров между программными потоками.">?</button></div>
+            <input id="power-workers" name="workers" type="number" min="1" step="1" value="1" aria-describedby="power-workers-range" required disabled />
+            <output data-power-auto="workers" for="power-workers">—</output>
+            <small class="system-setting-range" id="power-workers-range">Определяем диапазон…</small>
+          </div>
+          <div class="system-setting">
+            <div class="system-setting-label"><label for="power-budget">Бюджет обработки, МиБ</label><button type="button" class="info-icon system-setting-help" aria-label="Справка о настройке «Бюджет обработки, МиБ»" data-tooltip="В ручном режиме верхний предел равен установленной ОЗУ, в авто — 80% от неё. Для пакетов ядро делит между карточками память, доступную до порога нагрузки выбранного режима. 1 024 МиБ равны 1 ГиБ.">?</button></div>
+            <input id="power-budget" name="budget" type="number" min="16" step="1" value="32" aria-describedby="power-budget-range" required disabled />
+            <output data-power-auto="budget" for="power-budget">—</output>
+            <small class="system-setting-range" id="power-budget-range">Определяем диапазон…</small>
+          </div>
+          <div class="system-setting">
+            <div class="system-setting-label"><label for="power-part">Строк в одной порции</label><button type="button" class="info-icon system-setting-help" aria-label="Справка о настройке «Строк в одной порции»" data-tooltip="Допустимый максимум рассчитан по бюджету ОЗУ, числу потоков и оценке размера строки CSV. Фактическая порция подстраивается по свободной памяти и времени обработки; меньшие порции ускоряют реакцию на паузу.">?</button></div>
+            <input id="power-part" name="part" type="number" min="1" step="1" value="1024" aria-describedby="power-part-range" required disabled />
+            <output data-power-auto="part" for="power-part">—</output>
+            <small class="system-setting-range" id="power-part-range">Определяем диапазон…</small>
+          </div>
+          <div class="system-setting">
+            <div class="system-setting-label"><label for="power-rate">Лимит строк/с</label><button type="button" class="info-icon system-setting-help" aria-label="Справка о настройке «Лимит строк/с»" data-tooltip="Верхняя граница суммарной скорости активных карточек. Введите 0 для работы без заданного лимита. Например, 5 000 растягивает обработку миллиона строк одной карточки примерно до 200 секунд или дольше. Фактическая скорость зависит от файла, диска, ЦП и защиты от перегрузки.">?</button></div>
+            <input id="power-rate" name="rate" type="number" min="0" max="9007199254740991" step="1" value="0" aria-describedby="power-rate-range" required disabled />
+            <output data-power-auto="rate" for="power-rate">Без лимита</output>
+            <small class="system-setting-range" id="power-rate-range">0 — без лимита или от 100 строк/с</small>
+          </div>
+        </div>
+        <div class="system-cpu-protection">
+          <label><input id="power-cpu-protection" type="checkbox" checked aria-describedby="power-cpu-protection-help" /> Предохранитель ЦП</label>
+          <p class="system-help" id="power-cpu-protection-help">После 5 секунд нагрузки от 97% ядро снижает мощность и включает авто.</p>
+        </div>
+        <div class="system-power-footer">
+          <button type="submit" id="native-apply-power" class="toolbar-btn system-apply">Применить настройки</button>
+          <p id="native-power-status" role="status"></p>
+        </div>
+        <p id="native-profile-dossier" class="system-help" hidden></p>
+        <p id="native-hardware-dossier" class="system-help">Определяем характеристики устройства…</p>
+        <p id="native-power-reading" class="system-kernel-reading" aria-label="Состояние ядра">Запустите расчёт CSV, чтобы увидеть параметры ядра и фактическую скорость.</p>
+      </section>
+      <details id="native-power-lab" class="native-power-lab system-card">
+        <summary><span>Испытание профиля</span><span class="system-help">Лимиты устройства и заданные показания для ядра</span></summary>
+        <fieldset>
+          <legend>Профиль устройства и показания для ядра</legend>
+          <div class="system-setting system-profile-field">
+            <div class="system-setting-label"><label for="power-profile">Устройство</label><button type="button" class="info-icon system-setting-help" aria-label="Справка о настройке «Устройство»" data-tooltip="Меняет лимиты и показания, которые использует ядро при испытании. Графики ниже показывают измерения реального ПК.">?</button></div>
+            <select id="power-profile" name="profile">
+            <option value="real">Реальное</option>
+            <option value="weak">Слабое (1 логический процессор, 2 ГиБ)</option>
+            <option value="strong">Мощное (32 логических процессора, 64 ГиБ)</option>
+            <option value="custom">Своё</option>
+            </select>
+          </div>
+          <div id="native-simulation" hidden>
+            <div class="system-setting">
+              <div class="system-setting-label"><label for="power-cores">Логические процессоры</label><button type="button" class="info-icon system-setting-help" aria-label="Справка о настройке «Логические процессоры»" data-tooltip="Число логических процессоров в профиле. Верхняя квота агрегации равна меньшему из числа в профиле и числа, доступного на реальном устройстве.">?</button></div>
+              <input id="power-cores" name="cores" type="number" min="1" max="64" value="2" required />
+            </div>
+            <div class="system-setting">
+              <div class="system-setting-label"><label for="power-memory">Память, ГиБ</label><button type="button" class="info-icon system-setting-help" aria-label="Справка о настройке «Память, ГиБ»" data-tooltip="Объём памяти в профиле. Меньшее значение может уменьшить бюджет обработки. Физический объём памяти компьютера не меняется.">?</button></div>
+              <input id="power-memory" name="memory" type="number" min="2" max="64" value="4" required />
+            </div>
+            <div class="system-setting">
+              <div class="system-setting-label"><label for="power-cpu">ЦП в профиле, %</label><button type="button" class="info-icon system-setting-help" aria-label="Справка о настройке «ЦП в профиле»" data-tooltip="Заданное показание для регулятора. 90% проверяет обычное замедление в авто, а 98% позволяет проверить предохранитель примерно через 5 секунд работы расчёта.">?</button></div>
+              <input id="power-cpu" name="cpu" type="number" min="0" max="100" value="40" required />
+            </div>
+            <div class="system-setting">
+              <div class="system-setting-label"><label for="power-ram">Занято ОЗУ в профиле, %</label><button type="button" class="info-icon system-setting-help" aria-label="Справка о настройке «Занято ОЗУ в профиле»" data-tooltip="Заданный процент занятости памяти. При 97% ядро приостанавливает обработку. Чтобы проверить возобновление, выберите значение ниже 90% и снова запустите испытание.">?</button></div>
+              <input id="power-ram" name="ram" type="number" min="0" max="100" value="55" required />
+            </div>
+          </div>
+          <div id="native-profile-power" hidden>
+            <button type="button" id="native-set-overload" class="toolbar-btn">Подставить 98% для проверки предохранителя</button>
+            <p class="system-help">Задайте показания и нажмите «Запустить испытание». SIFT применит профиль к текущему CSV и снимет паузу с расчётов. Для испытания нужна хотя бы одна незавершённая диаграмма CSV. Графики мониторинга показывают реальный компьютер.</p>
+          </div>
+        </fieldset>
+      </details>
+    </form>
+    <form id="native-cpu-test-form" class="native-power-form">
+      <details class="native-power-lab system-card">
+        <summary><span>Нагрузка на реальный компьютер</span><span class="system-help">Тест ЦП Windows</span></summary>
+        <fieldset>
+          <legend>Реальная нагрузка на ЦП</legend>
+          <p class="system-help">Эти вычисления выполняются на вашем ПК. Они повышают нагрузку на ЦП Windows. Для проверки реакции ядра на реальные замеры используйте реальное устройство и оставьте расчёт CSV запущенным.</p>
+          <div class="system-stress-grid">
+            <label>Потоки нагрузки <input id="native-stress-workers" form="native-cpu-test-form" type="number" min="1" step="1" value="4" required aria-describedby="native-stress-limit" /><small id="native-stress-limit"></small></label>
+            <label>Занятость потока, % <input id="native-stress-duty" form="native-cpu-test-form" type="number" min="10" max="100" value="75" step="5" required /></label>
+            <label>Длительность, с <input id="native-stress-duration" form="native-cpu-test-form" type="number" min="5" max="30" value="15" step="1" required /></label>
+          </div>
+          <div class="system-actions">
+            <button type="button" id="native-stress-start" class="toolbar-btn system-apply">Запустить нагрузку</button>
+            <button type="button" id="native-stress-stop" class="toolbar-btn" disabled>Снять нагрузку</button>
+            <button type="button" id="native-stress-max" class="toolbar-btn">Выставить максимум на 15 с</button>
+          </div>
+          <progress id="native-stress-time" value="0" max="15" aria-label="Ход испытания ЦП" hidden></progress>
+          <p id="native-stress-status" role="status"></p>
+          <p id="native-stress-reading" aria-label="Фактическая нагрузка ЦП">ЦП сейчас —</p>
+        </fieldset>
+      </details>
+    </form>
+
+      <details class="native-power-lab system-card">
+        <summary>Как ядро использует ресурсы</summary>
+        <div class="system-resource-notes">
+          <dl>
+            <dt>ЦП</dt><dd>Читает структуру CSV, разбирает выбранные столбцы и считает результаты. Веб-интерфейс отдельно рисует диаграммы по готовым числам.</dd>
+            <dt>ОЗУ</dt><dd>Хранит буферы чтения, текущие порции и накопленный итог. Бюджет пакетов задаёт максимум допустимого выделения.</dd>
+            <dt>Накопитель</dt><dd>Отдаёт байты CSV и принимает контрольные точки расчётов. Windows может ускорять повторные чтения через файловый кэш.</dd>
+            <dt>ГП</dt><dd>Может помогать браузеру с отрисовкой. Агрегация CSV выполняется на ЦП.</dd>
+          </dl>
+          <p id="native-memory-reading" class="system-kernel-reading">Замеры памяти процессов появятся при расчёте CSV.</p>
+          <p><strong>Где ускорять.</strong> Сначала замерить чтение, парсинг и агрегацию. При множестве карточек один проход по CSV для нескольких диаграмм может сократить повторное чтение и разбор.</p>
+          <a id="native-kernel-guide" href="/docs/thesis-context/engine-guide.html" target="_blank" rel="noopener">Подробное объяснение со схемами</a>
+        </div>
+      </details>
+      <h2 class="system-section-title">Ресурсы компьютера</h2>
       <p id="system-notice" class="system-notice" hidden></p>
       <div class="system-grid">
         <section class="system-card" data-resource="cpu" aria-labelledby="monitor-cpu">
@@ -377,8 +487,21 @@
     </main>
     </section>
 
-    <script type="module" src="/src/main.ts"></script>
+<script type="module" src="/src/main.ts"></script>
 
+    <dialog id="native-disable-protection" class="native-power-dialog" aria-labelledby="native-disable-protection-title" aria-describedby="native-disable-protection-text">
+      <h2 id="native-disable-protection-title">Отключить предохранитель ЦП?</h2>
+      <p id="native-disable-protection-text">При длительной перегрузке SIFT продолжит работать в выбранном режиме. Компьютер может перестать отвечать.</p>
+      <form method="dialog" class="system-actions">
+        <button value="cancel" class="toolbar-btn" autofocus>Оставить включённым</button>
+        <button value="disable" class="toolbar-btn system-destructive">Отключить</button>
+      </form>
+    </dialog>
+    <dialog id="native-power-fallback" class="native-power-dialog" aria-labelledby="native-power-fallback-title">
+      <h2 id="native-power-fallback-title">Сработал предохранитель ЦП</h2>
+      <p id="native-power-fallback-message"></p>
+      <form method="dialog"><button class="toolbar-btn system-apply" autofocus>Понятно</button></form>
+    </dialog>
     <!-- Модальное окно выбора режима первой строки -->
     <div id="header-mode-modal" class="modal-overlay">
       <div class="modal">

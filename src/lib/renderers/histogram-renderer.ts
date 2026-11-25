@@ -9,6 +9,7 @@ export interface HistogramDrawOptions {
   placeholder?: string;
   showGrid?: boolean;
   showAxisLabels?: boolean;
+  showProgress?: boolean;
   binLabels?: string[];
   /** Знаков после запятой в подписях. 0 = целые. */
   precision?: number;
@@ -68,7 +69,9 @@ export class HistogramRenderer {
     const precision = typeof opts.precision === "number" ? opts.precision : 0;
 
     const AXIS_FONT = "12px -apple-system, sans-serif";
-    const AXIS_COLOR = "#000000";
+    const AXIS_COLOR = "#1e293b";
+    const formatTick = (value: number) => Math.abs(value) >= 1e6
+      ? compactTick.format(value) : formatNumberPrecise(value, precision);
 
     // ============================================================
     // РАСЧЁТ ГРАНИЦ — до всего остального
@@ -89,7 +92,7 @@ export class HistogramRenderer {
       let maxYLabelW = 0;
       for (let i = 0; i <= 5; ++i) {
         const v = niceMax * (i / 5);
-        const w = ctx.measureText(formatNumberPrecise(v, precision)).width;
+        const w = ctx.measureText(formatTick(v)).width;
         if (w > maxYLabelW) maxYLabelW = w;
       }
       // 14px — полоса под вертикальную подпись оси Y
@@ -115,7 +118,7 @@ export class HistogramRenderer {
     const hasBinLabels =
       showAxisLabels && !!opts.binLabels && opts.binLabels.length > 0;
 
-    let binLabelH = 0; // длина вертикальной метки бина (после поворота)
+    let binLabelH = showAxisLabels ? 14 : 0;
     if (hasBinLabels) {
       ctx.font = AXIS_FONT;
       let maxLabelW = 0;
@@ -123,7 +126,7 @@ export class HistogramRenderer {
         const w = ctx.measureText(lb).width;
         if (w > maxLabelW) maxLabelW = w;
       }
-      binLabelH = Math.ceil(maxLabelW);
+      binLabelH = Math.min(Math.ceil(maxLabelW), Math.floor(H * 0.28));
     }
 
     const axisXLabelH = opts.xLabel ? 20 : 0;
@@ -131,7 +134,8 @@ export class HistogramRenderer {
     // Зазор между бинами и подписью оси X.
     // Пока бины показываются, между ними и подписью нужно минимум
     // 20px, чтобы вертикальные метки бинов не касались названия оси.
-    const BIN_AXIS_GAP = showAxisLabels && binLabelH > 0 ? 20 : 6;
+    const BIN_AXIS_GAP = 6;
+    const progressBand = opts.showProgress === false ? 0 : 16;
 
     // padB = верхний зазор (6)
     //      + длина вертикальных меток (binLabelH)
@@ -140,10 +144,10 @@ export class HistogramRenderer {
     //      + нижний отступ (6)
     let padB: number;
     if (showAxisLabels) {
-      padB = 6 + binLabelH + BIN_AXIS_GAP + axisXLabelH + 6;
+      padB = 6 + binLabelH + BIN_AXIS_GAP + axisXLabelH + progressBand + 6;
       if (padB < 26) padB = 26;
     } else {
-      padB = 26;
+      padB = axisXLabelH + progressBand + 6;
     }
 
     const plotW = W - padL - padR;
@@ -204,7 +208,7 @@ export class HistogramRenderer {
         const t = i / 5;
         const y = padT + plotH - t * plotH;
         const v = niceMax * t;
-        ctx.fillText(formatNumberPrecise(v, precision), padL - 8, y);
+        ctx.fillText(formatTick(v), padL - 8, y);
       }
     }
 
@@ -238,25 +242,28 @@ export class HistogramRenderer {
       ctx.textBaseline = "middle";
 
       if (opts.binLabels && opts.binLabels.length === n) {
-        const step = Math.max(1, Math.ceil(n / 15));
+        const step = Math.max(1, Math.ceil(18 / slotW));
         for (let i = 0; i < n; i += step) {
           const x = padL + (i + 0.5) * slotW;
           ctx.save();
           ctx.translate(x, padT + plotH + 6);
           ctx.rotate(-Math.PI / 2);
-          ctx.fillText(opts.binLabels[i], 0, 0);
+          ctx.fillText(opts.binLabels[i], 0, 0, binLabelH);
           ctx.restore();
         }
       } else {
-        for (let i = 0; i <= 5; ++i) {
-          const t = i / 5;
-          const x = padL + t * plotW;
-          const v = state.min + t * (state.max - state.min);
-          ctx.save();
-          ctx.translate(x, padT + plotH + 6);
-          ctx.rotate(-Math.PI / 2);
-          ctx.fillText(formatNumberPrecise(v, precision), 0, 0);
-          ctx.restore();
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        const textAt = (fraction: number) => formatTick(state.min + fraction * (state.max - state.min));
+        const steps = [5, 2, 1].find(count => plotW / count >= 14 + Math.max(
+          ...Array.from({ length: count + 1 }, (_, i) => ctx.measureText(textAt(i / count)).width),
+        )) ?? 1;
+        for (let i = 0; i <= steps; ++i) {
+          const fraction = i / steps;
+          const label = textAt(fraction);
+          const half = ctx.measureText(label).width / 2;
+          const x = Math.max(half + 4, Math.min(padL + fraction * plotW, W - half - 4));
+          ctx.fillText(label, x, padT + plotH + 6);
         }
       }
     }
@@ -268,7 +275,7 @@ export class HistogramRenderer {
       ctx.font = "13px -apple-system, sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "bottom";
-      ctx.fillText(opts.xLabel, padL + plotW / 2, H - 22);
+      ctx.fillText(opts.xLabel, padL + plotW / 2, H - progressBand - 6, plotW);
     }
 
     // ---- Название оси Y ----
@@ -338,30 +345,32 @@ export class HistogramRenderer {
       );
     }
 
-    // ---- Σ и прогресс ----
-    let sumCounts = 0;
-    for (const c of counts) sumCounts += c;
+    if (opts.showProgress !== false) {
+      // ---- Σ и прогресс ----
+      let sumCounts = 0;
+      for (const c of counts) sumCounts += c;
 
-    const progress = state.total > 0 ? state.processed / state.total : 0;
-    ctx.fillStyle = "#eef2f6";
-    ctx.fillRect(padL, H - 3, plotW, 2);
-    ctx.fillStyle = accent;
-    ctx.fillRect(padL, H - 3, plotW * progress, 2);
+      const progress = state.total > 0 ? state.processed / state.total : 0;
+      ctx.fillStyle = "#eef2f6";
+      ctx.fillRect(padL, H - 3, plotW, 2);
+      ctx.fillStyle = accent;
+      ctx.fillRect(padL, H - 3, plotW * progress, 2);
 
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "10px ui-monospace, monospace";
-    ctx.textAlign = "right";
-    ctx.textBaseline = "bottom";
-    ctx.fillText(
-      `${(progress * 100).toFixed(1)}% · ${state.processed.toLocaleString("ru-RU")} из ${state.total.toLocaleString("ru-RU")}`,
-      padL + plotW,
-      H - 6,
-    );
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "10px ui-monospace, monospace";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(
+        `${(progress * 100).toFixed(1)}% · ${state.processed.toLocaleString("ru-RU")} из ${state.total.toLocaleString("ru-RU")}`,
+        padL + plotW,
+        H - 6,
+      );
 
-    ctx.textAlign = "left";
-    const sumText = `Σ ${sumCounts.toLocaleString("ru-RU")} / ${state.total.toLocaleString("ru-RU")}`;
-    ctx.fillStyle = sumCounts === state.total ? "#16a34a" : "#dc2626";
-    ctx.fillText(sumText, padL, H - 6);
+      ctx.textAlign = "left";
+      const sumText = `Σ ${sumCounts.toLocaleString("ru-RU")} / ${state.total.toLocaleString("ru-RU")}`;
+      ctx.fillStyle = sumCounts === state.total ? "#16a34a" : "#dc2626";
+      ctx.fillText(sumText, padL, H - 6);
+    }
 
     this.lastPlot = {
       padL,
@@ -452,6 +461,8 @@ function niceCeil(x: number): number {
  * precision = 0 → целое с разделителем разрядов
  * precision 1..5 → фиксированное кол-во знаков после точки
  */
+const compactTick = new Intl.NumberFormat("ru-RU", { notation: "compact", maximumFractionDigits: 1 });
+
 export function formatNumberPrecise(x: number, precision: number): string {
   if (!isFinite(x)) return String(x);
   const a = Math.abs(x);

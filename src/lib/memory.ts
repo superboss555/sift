@@ -75,7 +75,7 @@ export function collectMemoryStats(
  */
 export function formatBytes(bytes: number): string {
     if (bytes === 0) return '0 Б';
-    const units = ['Б', 'КБ', 'МБ', 'ГБ'];
-    const i = Math.floor(Math.log(bytes) / Math.log(1024));
+    const units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ', 'ПБ', 'ЭБ'];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
     return `${(bytes / Math.pow(1024, i)).toFixed(2)} ${units[i]}`;
 }

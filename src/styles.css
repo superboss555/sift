@@ -926,6 +926,7 @@ tr:hover {
   background: white;
   padding: 12px 20px;
   flex-shrink: 0;
+  flex-wrap: wrap;
   border-bottom: 1.5px solid #d8dde3;
   margin: 0;
   border-radius: 0;
@@ -949,6 +950,13 @@ tr:hover {
 .toolbar-btn:hover {
   border-color: #4a9eff;
   color: #4a9eff;
+}
+
+#recalculate-finished { white-space: nowrap; }
+#recalculate-finished:disabled {
+  border-color: #d8dee8;
+  color: #64748b;
+  cursor: default;
 }
 
 .toolbar-btn.icon-only {
@@ -994,68 +1002,67 @@ tr:hover {
    ПРОГРЕСС ОБРАБОТКИ В ТУЛБАРЕ
    ============================================================ */
 
+
 .toolbar-progress {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  background: #f5f7fa;
+  gap: 5px 12px;
+  min-width: 195px;
+  padding: 7px 10px;
+  border: 1px solid #d9e4f2;
   border-radius: 8px;
-  border: 1px solid #e5e9ee;
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
-}
-
-.toolbar-progress-icon {
-  font-size: 14px;
-  line-height: 1;
-  color: #64748b;
-}
-
-.toolbar-progress-time {
-  font-family: ui-monospace, monospace;
-  font-size: 12px;
-  font-weight: 600;
+  background: #f5f8fc;
   color: #334155;
-  min-width: 56px;
-  text-align: right;
-}
-
-.toolbar-progress-bar-wrap {
-  width: 90px;
-  height: 6px;
-  background: #e5e9ee;
-  border-radius: 3px;
-  overflow: hidden;
-  flex-shrink: 0;
-}
-
-.toolbar-progress-bar {
-  height: 100%;
-  width: 0%;
-  background: #4a9eff;
-  transition: width 0.15s linear;
-  border-radius: 3px;
-}
-
-.toolbar-progress-pct {
   font-size: 12px;
-  font-weight: 700;
-  color: #4a9eff;
-  min-width: 46px;
-  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
-/* Завершённое состояние — приглушённые цвета */
-.toolbar-progress:not(.live) .toolbar-progress-time {
-  color: #64748b;
+.toolbar-progress-label {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 8px;
 }
-.toolbar-progress:not(.live) .toolbar-progress-pct {
-  color: #94a3b8;
+
+.toolbar-progress-label strong { color: #172b4d; }
+.toolbar-progress-pct { color: #1d4ed8; font-weight: 700; }
+.toolbar-progress > progress { grid-column: 1 / -1; }
+
+.chart-progress-track {
+  display: block;
+  appearance: none;
+  width: 100%;
+  height: 5px;
+  border: 0;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #e2e8f0;
+  color: #2563eb;
 }
-.toolbar-progress:not(.live) .toolbar-progress-bar {
-  background: #94a3b8;
+
+.chart-progress-track::-webkit-progress-bar { background: #e2e8f0; }
+.chart-progress-track::-webkit-progress-value { background: #2563eb; border-radius: 4px; }
+.chart-progress-track::-moz-progress-bar { background: #2563eb; border-radius: 4px; }
+
+.chart-progress {
+  flex: none;
+  margin: 0 12px;
+  padding: 6px 4px 8px;
+  border-top: 1px solid #e2e8f0;
+  color: #475569;
+  font-size: 12px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
+
+.chart-progress-reading { margin: 0 0 5px; color: #1e3a64; font-weight: 650; }
+.chart-progress[data-state="error"] .chart-progress-reading { color: #b91c1c; }
+.chart-progress-details { margin: 5px 0 0; }
+.chart-progress-details:empty { display: none; }
+.chart-progress-details > p { margin: 0; font: inherit; color: inherit; }
+.chart-progress-details > p:empty { display: none; }
+.chart-progress-details > p + p { margin-top: 3px; }
 
 /* ============================================================
    СТРАНИЦА 2: РАБОЧИЙ LAYOUT

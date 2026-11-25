@@ -1,6 +1,10 @@
 import "./styles.css";
 import "./monitor.js";
 import {
+  nativeAvailable, selectNative, loadSelectedFile, scheduleNative, cancelNativeCard,
+  stopNative, showNativeToolbar, type NativePreview, type NativeSnapshot, type ChartRequest,
+} from "./native-stream.js";
+import {
   BusinessChartRenderer,
   BusinessData,
   type Aggregation,
@@ -13,13 +17,16 @@ import { accumulatePie, pieGroupNames, pieSeries, PieChartRenderer, type PieData
 
 import {
   loadFile,
+  inferColumnTypes,
   orderOrdinalValues,
   type ParsedData,
   type ColumnType,
 } from "./lib/loader.js";
 import { collectMemoryStats, formatBytes } from "./lib/memory.js";
+import { BROWSER_CSV_MAX_BYTES, LARGE_CSV_BROWSER_MESSAGE, MAX_NATIVE_SCANS } from "./lib/csv-limits.js";
 import {
   saveSession,
+  saveNativeSession,
   loadSession,
   clearSession,
   sessionToFile,
@@ -62,6 +69,7 @@ import { GroupedBoxPlotRenderer } from "./lib/renderers/grouped-box-plot-rendere
 
 import {
   saveVizState,
+  rememberVizState,
   loadVizState,
   clearVizState,
   type VizState,
@@ -159,12 +167,12 @@ const columnsList = document.getElementById("columns-list") as HTMLUListElement;
 const toolbarProgress = document.getElementById(
   "toolbar-progress",
 ) as HTMLDivElement;
-const toolbarProgressTime = document.getElementById(
-  "toolbar-progress-time",
+const toolbarProgressCount = document.getElementById(
+  "toolbar-progress-count",
 ) as HTMLSpanElement;
 const toolbarProgressBar = document.getElementById(
   "toolbar-progress-bar",
-) as HTMLDivElement;
+) as HTMLProgressElement;
 const toolbarProgressPct = document.getElementById(
   "toolbar-progress-pct",
 ) as HTMLSpanElement;
@@ -258,6 +266,18 @@ function hideInfoTooltip() {
   infoTooltip.classList.add("hidden");
 }
 
+for (const icon of document.querySelectorAll<HTMLButtonElement>(".system-setting-help")) {
+  icon.setAttribute("aria-label", icon.dataset.tooltip!);
+  icon.addEventListener("mouseenter", () => showInfoTooltip(icon));
+  icon.addEventListener("mouseleave", hideInfoTooltip);
+  icon.addEventListener("focus", () => showInfoTooltip(icon));
+  icon.addEventListener("blur", hideInfoTooltip);
+  icon.addEventListener("click", () => showInfoTooltip(icon));
+  icon.addEventListener("keydown", event => {
+    if (event.key === "Escape") hideInfoTooltip();
+  });
+}
+
 // ============================================================
 // СОСТОЯНИЕ ПРИЛОЖЕНИЯ
 // ============================================================
@@ -321,7 +341,68 @@ const COLUMN_TYPE_ORDER: ColumnType["type"][] = [
 // ЗАГРУЗКА ФАЙЛА
 // ============================================================
 
-dropZone.addEventListener("click", () => fileInput.click());
+let nativePreview: NativePreview | undefined;
+let openingNative = false;
+const statusLineEl = document.getElementById("status-line")!;
+const nativeRedraw = new Map<string, { redraw(): void; stop(): void }>();
+
+async function openNative(source: "project" | "pick" | "repreview", path?: string) {
+  if (openingNative) return;
+  openingNative = true;
+  errorDiv.style.display = "none";
+  statusLineEl.textContent = "Читаем предпросмотр…";
+  try {
+    const selected = await selectNative(source, {
+      header: hasHeadersCheckbox.checked, delimiter: delimiterSelect.value, path, id: nativePreview?.id,
+    });
+    if ("cancelled" in selected) {
+      statusLineEl.textContent = "";
+      return;
+    }
+    if ("workbook" in selected) {
+      await handleFile(await loadSelectedFile(selected));
+      return;
+    }
+    const layout = !currentData ? await loadVizState() : null;
+    const recoverLayout = layout && !layout.workspaceId && layout.fileName === selected.name;
+    await saveNativeSession(selected.id, selected.name, selected.fileBytes, hasHeadersCheckbox.checked, delimiterSelect.value);
+    if (!recoverLayout) await clearVizState();
+    resetVizOptions();
+    useNativePreview(selected);
+    if (recoverLayout) reopenWorkspace(layout);
+  } catch (error) {
+    statusLineEl.textContent = "";
+    showError("Не удалось открыть файл: " + (error as Error).message);
+  } finally {
+    openingNative = false;
+  }
+}
+
+function useNativePreview(selected: NativePreview) {
+    nativePreview = selected;
+    vizScreenInitialized = false;
+    currentFileName = selected.name;
+    currentData = {
+      headers: selected.headers, rows: selected.rows, columnTypes: inferColumnTypes(selected.headers, selected.rows),
+      rowCount: selected.rows.length, columnCount: selected.headers.length, fileName: selected.name,
+      hasHeaders: hasHeadersCheckbox.checked, detectedHeaders: hasHeadersCheckbox.checked, dropFirstRow: false,
+      delimiter: selected.delimiter, delimiterAuto: delimiterSelect.value === "auto", sourceFormat: "csv",
+    };
+    dropZone.style.display = "none";
+    loadFromProjectBtn.style.display = "none";
+    currentFileBar.style.display = "flex";
+    currentFileNameEl.textContent = selected.name;
+    delimiterLabel.classList.remove("hidden");
+    delimiterDetected.textContent = visualizeDelimiter(selected.delimiter);
+    renderResult(currentData, new File([], selected.name), selected.fileBytes);
+    nextBtn.style.display = "inline-flex";
+}
+
+dropZone.addEventListener("click", async event => {
+  if (event.target === fileInput) return;
+  if (await nativeAvailable) { stopNative(); await openNative("pick"); }
+  else fileInput.click();
+});
 
 fileInput.addEventListener("change", () => {
   if (fileInput.files?.length) handleFile(fileInput.files[0]);
@@ -382,6 +463,9 @@ document.addEventListener("paste", (e) => {
 });
 
 newFileBtn.addEventListener("click", async () => {
+  stopNative();
+  nativePreview = undefined;
+  showNativeToolbar(false);
   await clearSession();
   await clearVizState();
   resetVizOptions();
@@ -404,6 +488,7 @@ newFileBtn.addEventListener("click", async () => {
 });
 
 hasHeadersCheckbox.addEventListener("change", async () => {
+  if (nativePreview) { stopNative(); await openNative("repreview"); return; }
   const session = await loadSession();
   if (!session) return;
 
@@ -428,6 +513,7 @@ hasHeadersCheckbox.addEventListener("change", async () => {
 });
 
 delimiterSelect.addEventListener("change", async () => {
+  if (nativePreview) { stopNative(); await openNative("repreview"); return; }
   const session = await loadSession();
   if (!session) return;
 
@@ -452,6 +538,11 @@ async function handleFile(
       `Формат «${ext}» не поддерживается. Разрешены: ${ALLOWED_EXTENSIONS.map((e) => "." + e).join(", ")}`,
     );
     rejectAnimation();
+    return;
+  }
+
+  if (getExtension(file.name) === "csv" && file.size > BROWSER_CSV_MAX_BYTES) {
+    showError(LARGE_CSV_BROWSER_MESSAGE);
     return;
   }
 
@@ -501,6 +592,13 @@ async function handleFile(
     currentFileBar.style.display = "flex";
     currentFileNameEl.textContent = file.name;
 
+    if (nativePreview) {
+      stopNative();
+      resetVizOptions();
+      vizScreenInitialized = false;
+      nativePreview = undefined;
+    }
+    showNativeToolbar(false);
     renderResult(data, file);
 
     currentData = data;
@@ -614,8 +712,14 @@ async function navigateBrowser(dir: string) {
 
 async function loadFileFromProject(path: string, name: string) {
   closeDatasetModal();
+  if (name.toLowerCase().endsWith(".csv") && await nativeAvailable) {
+    stopNative();
+    await openNative("project", path);
+    return;
+  }
   try {
     const res = await fetch(`/api/read-file?path=${encodeURIComponent(path)}`);
+    if (res.status === 413) throw new Error(await res.text());
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const blob = await res.blob();
     const file = new File([blob], name, {
@@ -732,51 +836,55 @@ function askPromoteToHeaders(): Promise<"promote" | "cancel"> {
 async function restoreSession() {
   try {
     const session = await loadSession();
-    if (!session) return;
+    if (!session) {
+      const previous = await loadVizState();
+      if (previous?.cards.length && !previous.workspaceId) {
+        statusLineEl.textContent = `Чтобы восстановить рабочее поле, откройте прежний файл «${previous.fileName}».`;
+      }
+      return;
+    }
 
     hasHeadersCheckbox.checked = session.hasHeaders;
     delimiterSelect.value = session.delimiter || "auto";
 
-    const file = sessionToFile(session);
-    await handleFile(
-      file,
-      session.hasHeaders,
-      session.dropFirstRow,
-      session.delimiter,
-    );
-
-    if (!currentData) return;
-
-    // Проверяем, есть ли сохранённое состояние визуализаций
     const vizState = await loadVizState();
-    if (!vizState) return;
-    if (vizState.fileName !== session.fileName) return;
-    if (vizState.cards.length === 0) return;
-
-    // Сразу открываем страницу 2 и восстанавливаем карточки
-    pageUpload.classList.remove("active");
-    pageVisualize.classList.add("active");
-    vizFileName.textContent = currentFileName;
-
-    renderColumnsList();
-    renderVizOptions();
-    updateColumnsAvailability();
-
-    restoreVizState(vizState);
-
-    vizScreenInitialized = true;
-
-    window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+    const layout = vizState?.fileName === session.fileName && vizState.workspaceId === session.nativeId ? vizState : null;
+    if (session.nativeId) {
+      statusLineEl.textContent = "Восстанавливаем рабочее поле…";
+      const selected = await selectNative("restore", {
+        id: session.nativeId, header: session.hasHeaders, delimiter: session.delimiter,
+      });
+      if ("cancelled" in selected || "workbook" in selected) throw new Error("Сохранённый CSV недоступен.");
+      useNativePreview(selected);
+    } else {
+      await handleFile(sessionToFile(session), session.hasHeaders, session.dropFirstRow, session.delimiter);
+    }
+    if (currentData && layout && (layout.workspaceOpen !== undefined || layout.cards.length)) reopenWorkspace(layout);
   } catch (err) {
-    console.warn("Не удалось восстановить сессию:", err);
+    statusLineEl.textContent = "";
+    showError("Не удалось восстановить сеанс: " + (err as Error).message);
   }
+}
+
+function reopenWorkspace(layout: VizState) {
+  const show = layout.workspaceOpen !== false;
+  pageUpload.classList.toggle("active", !show);
+  pageVisualize.classList.toggle("active", show);
+  vizFileName.textContent = currentFileName;
+  showNativeToolbar(Boolean(nativePreview));
+  renderColumnsList();
+  renderVizOptions();
+  restoreVizState(layout);
+  updateColumnsAvailability();
+  vizScreenInitialized = true;
+  scheduleSaveVizState();
 }
 
 // ============================================================
 // РЕНДЕР СТРАНИЦЫ ЗАГРУЗКИ
 // ============================================================
 
-function renderResult(data: ParsedData, file: File) {
+function renderResult(data: ParsedData, file: File, streamFileBytes?: number) {
   const previewRows = data.rows.slice(0, 50);
   const mem = collectMemoryStats(file, data);
   const memoryRatio =
@@ -801,7 +909,9 @@ function renderResult(data: ParsedData, file: File) {
 
   const statusLine = document.getElementById("status-line") as HTMLDivElement;
   if (statusLine) {
-    statusLine.innerHTML = headersChip + delimiterChip + typesChip + rowsChip;
+    const streamChip = streamFileBytes === undefined ? rowsChip
+      : `<span class="status-chip info">Предпросмотр: ${data.rows.length} строк · ${formatBytes(streamFileBytes)}</span>`;
+    statusLine.innerHTML = headersChip + delimiterChip + typesChip + streamChip;
   }
 
   const html = `
@@ -854,7 +964,7 @@ function renderResult(data: ParsedData, file: File) {
                   .map(
                     (ct) => `
                     <span class="column-badge ${ct.type}" title="Числовых значений: ${Math.round(ct.numericRatio * 100)}%">
-                        ${ct.name} · ${ct.type}
+                        ${escapeHtml(ct.name)} · ${ct.type}
                     </span>
                 `,
                   )
@@ -884,6 +994,9 @@ function renderResult(data: ParsedData, file: File) {
     `;
 
   resultDiv.innerHTML = html;
+  if (streamFileBytes !== undefined) {
+    for (const card of [...resultDiv.querySelectorAll(".card")].slice(0, 2)) card.remove();
+  }
 }
 
 function escapeHtml(s: string): string {
@@ -920,6 +1033,7 @@ nextBtn.addEventListener("click", () => {
   pageVisualize.classList.add("active");
 
   vizFileName.textContent = currentFileName;
+  showNativeToolbar(Boolean(nativePreview));
 
   renderColumnsList();
 
@@ -937,11 +1051,13 @@ nextBtn.addEventListener("click", () => {
     createSheet();
   }
 
+  scheduleSaveVizState();
   window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
 });
 backBtn.addEventListener("click", () => {
   pageVisualize.classList.remove("active");
   pageUpload.classList.add("active");
+  scheduleSaveVizState();
 });
 
 togglePanelsBtn.addEventListener("click", () => {
@@ -1509,6 +1625,7 @@ interface Bucket {
 }
 
 interface CardSettings {
+  nativeRange?: [number, number];
   business?: BusinessSettings;
   pie?: { topN: number; labels: PieLabels; groups: [string, string] };
   title: string;
@@ -1720,6 +1837,7 @@ function serializeCard(c: VizCard): any {
       title: c.settings.title,
       pie: c.settings.pie,
       business: c.settings.business,
+      nativeRange: c.settings.nativeRange,
       showLegend: c.settings.showLegend,
       showAxisLabels: c.settings.showAxisLabels,
       legendText: c.settings.legendText,
@@ -1760,6 +1878,8 @@ function collectVizState(): VizState | null {
 
   return {
     fileName: currentFileName,
+    workspaceId: nativePreview?.id,
+    workspaceOpen: !pageUpload.classList.contains("active"),
     savedAt: Date.now(),
     // legacy-поле для обратной совместимости
     cards: serializedSheets.flatMap((s) => s.cards),
@@ -1778,6 +1898,8 @@ let saveVizTimer: number | null = null;
 
 /** Дебаунс: сохраняем не чаще, чем раз в 400 мс. */
 function scheduleSaveVizState() {
+  const state = collectVizState();
+  if (state) rememberVizState(state);
   if (saveVizTimer !== null) window.clearTimeout(saveVizTimer);
   saveVizTimer = window.setTimeout(() => {
     saveVizTimer = null;
@@ -1789,11 +1911,7 @@ async function persistVizState() {
   const state = collectVizState();
   if (!state) return;
   try {
-    if (state.cards.length === 0) {
-      await clearVizState();
-    } else {
-      await saveVizState(state);
-    }
+    await saveVizState(state);
   } catch (err) {
     console.warn("[viz] не удалось сохранить состояние:", err);
   }
@@ -1895,10 +2013,12 @@ function restoreVizState(state: VizState) {
       const slot = sc.settings.slots[i];
       if (!slot) continue;
       if (!currentData) continue;
-      const ct = currentData.columnTypes[slot.columnIndex];
+      const columnIndex = currentData.columnTypes[slot.columnIndex]?.name === slot.name
+        ? slot.columnIndex : currentData.columnTypes.findIndex(column => column.name === slot.name);
+      const ct = currentData.columnTypes[columnIndex];
       if (!ct) continue;
       fixedSlots[i] = {
-        columnIndex: slot.columnIndex,
+        columnIndex,
         name: ct.name,
         legendText: slot.legendText,
       };
@@ -1921,6 +2041,7 @@ function restoreVizState(state: VizState) {
         title: sc.settings.title,
         pie: sc.settings.pie,
         business: sc.settings.business,
+        nativeRange: sc.settings.nativeRange,
         showLegend: sc.settings.showLegend ?? false,
         showAxisLabels: sc.settings.showAxisLabels ?? true,
         legendText: sc.settings.legendText ?? "",
@@ -2060,22 +2181,78 @@ const GUIDE_PADDING = 8;
 //   3) Иначе — время последней завершённой, 100%.
 //   4) Когда runs пусты — тулбар скрыт.
 
+
 interface ProgressRun {
   processed: number;
   total: number;
   startedAt: number;
   finishedAt: number | null;
+  state: "running" | "done" | "error" | "cancelled";
+  footer: HTMLElement;
+  reading: HTMLElement;
+  track: HTMLProgressElement;
 }
 
 const progressRuns = new Map<string, ProgressRun>();
-let progressRafHandle = 0;
+const recalculateButton = document.getElementById("recalculate-finished") as HTMLButtonElement;
+const recalculationQueue = new Map<string, VizCard>();
+let recalculationScheduled = false;
 
-function registerProgressRun(runId: string, total: number) {
+recalculateButton.addEventListener("click", () => {
+  for (const sheet of sheets) {
+    for (const card of sheet.cards) {
+      if (progressRuns.get(card.id)?.state === "done") recalculationQueue.set(card.id, card);
+    }
+  }
+  startQueuedRecalculations();
+});
+
+function startQueuedRecalculations() {
+  let slots = nativePreview
+    ? MAX_NATIVE_SCANS - [...progressRuns.values()].filter(run => run.state === "running").length
+    : Infinity;
+  for (const [id, card] of recalculationQueue) {
+    if (slots <= 0) break;
+    recalculationQueue.delete(id);
+    if (progressRuns.get(id)?.state !== "done") continue;
+    syncCardVisual(card, true);
+    if (progressRuns.get(id)?.state === "running") slots--;
+  }
+  updateProgressUI();
+}
+
+function scheduleQueuedRecalculations() {
+  if (!recalculationQueue.size || recalculationScheduled) return;
+  recalculationScheduled = true;
+  queueMicrotask(() => {
+    recalculationScheduled = false;
+    startQueuedRecalculations();
+  });
+}
+let progressTimer: ReturnType<typeof setTimeout> | undefined;
+const progressPercent = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
+
+function registerProgressRun(runId: string, total: number, details?: HTMLElement) {
+  const card = document.getElementById(runId);
+  if (!card) return;
+  progressRuns.get(runId)?.footer.remove();
+  const footer = document.createElement("footer");
+  footer.className = "chart-progress";
+  const reading = document.createElement("p");
+  reading.className = "chart-progress-reading";
+  const track = document.createElement("progress");
+  track.className = "chart-progress-track";
+  track.max = 100;
+  track.setAttribute("aria-label", "Обработка данных карточки");
+  footer.append(reading, track);
+  if (details) {
+    details.classList.add("chart-progress-details");
+    footer.append(details);
+  }
+  card.append(footer);
   progressRuns.set(runId, {
-    processed: 0,
-    total,
-    startedAt: performance.now(),
-    finishedAt: null,
+    processed: 0, total, startedAt: performance.now(), finishedAt: null,
+    state: "running", footer, reading, track,
   });
   ensureProgressTick();
   updateProgressUI();
@@ -2088,104 +2265,75 @@ function updateProgressRun(runId: string, processed: number, total?: number) {
   if (total !== undefined) run.total = total;
 }
 
-/** Помечает run завершённым, но оставляет в map — чтобы показать финальное время. */
-function finishProgressRun(runId: string) {
+function finishProgressRun(runId: string, state: "done" | "error" | "cancelled" = "done") {
   const run = progressRuns.get(runId);
-  if (!run) return;
-  run.processed = run.total;
+  if (!run || run.finishedAt !== null) return;
+  if (state === "done") run.processed = run.total;
+  run.state = state;
   run.finishedAt = performance.now();
   updateProgressUI();
+  scheduleQueuedRecalculations();
 }
 
-/** Удаляет run целиком (при закрытии карточки, смене колонки и т.п.). */
 function unregisterProgressRun(runId: string) {
-  progressRuns.delete(runId);
-  updateProgressUI();
+  progressRuns.get(runId)?.footer.remove();
+  recalculationQueue.delete(runId);
+  if (progressRuns.delete(runId)) {
+    updateProgressUI();
+    scheduleQueuedRecalculations();
+  }
 }
 
 function resetProgress() {
+  for (const run of progressRuns.values()) run.footer.remove();
   progressRuns.clear();
-  if (progressRafHandle) {
-    cancelAnimationFrame(progressRafHandle);
-    progressRafHandle = 0;
-  }
+  recalculationQueue.clear();
+  clearTimeout(progressTimer);
+  progressTimer = undefined;
   updateProgressUI();
 }
 
 function ensureProgressTick() {
-  if (progressRafHandle) return;
-  const tick = () => {
+  if (progressTimer !== undefined) return;
+  progressTimer = setTimeout(() => {
+    progressTimer = undefined;
     updateProgressUI();
-    const hasActive = Array.from(progressRuns.values()).some(
-      (r) => r.finishedAt === null,
-    );
-    progressRafHandle = hasActive ? requestAnimationFrame(tick) : 0;
-  };
-  progressRafHandle = requestAnimationFrame(tick);
+    if ([...progressRuns.values()].some(run => run.state === "running")) ensureProgressTick();
+  }, 250);
+}
+
+function percentage(processed: number, total: number, done: boolean) {
+  if (done) return 100;
+  return total > 0 ? Math.max(0, Math.min(99.9, Math.floor(processed / total * 1000) / 10)) : 0;
 }
 
 function updateProgressUI() {
-  if (progressRuns.size === 0) {
-    toolbarProgress.style.display = "none";
-    return;
+  const now = performance.now();
+  const runs = [...progressRuns.values()];
+  let total = 0, processed = 0, done = 0, errors = 0, stopped = 0;
+  for (const run of runs) {
+    total += run.total;
+    processed += Math.min(run.processed, run.total);
+    done += Number(run.state === "done");
+    errors += Number(run.state === "error");
+    stopped += Number(run.state === "cancelled");
+    const pct = percentage(run.processed, run.total, run.state === "done");
+    const phase = { running: "Обработано", done: "Готово", error: "Ошибка", cancelled: "Остановлено" }[run.state];
+    run.track.value = pct;
+    run.footer.dataset.state = run.state;
+    const text = `${phase} ${progressPercent.format(pct)}% · ${run.state === "running" ? "Прошло" : "Время"} ${formatDuration((run.finishedAt ?? now) - run.startedAt)}`;
+    if (run.reading.textContent !== text) run.reading.textContent = text;
   }
 
-  toolbarProgress.style.display = "flex";
-
-  // 1. Активная карточка и у неё есть run
-  if (activeCardId) {
-    const activeRun = progressRuns.get(activeCardId);
-    if (activeRun) {
-      renderSingleRun(activeRun);
-      return;
-    }
-  }
-
-  // 2. Есть активные runs — суммарный
-  const allRuns = Array.from(progressRuns.values());
-  const activeRuns = allRuns.filter((r) => r.finishedAt === null);
-  if (activeRuns.length > 0) {
-    renderAggregateRun(activeRuns);
-    return;
-  }
-
-  // 3. Всё завершено — последняя завершённая
-  const latest = allRuns.reduce((a, b) =>
-    (a.finishedAt ?? 0) > (b.finishedAt ?? 0) ? a : b,
-  );
-  renderSingleRun(latest);
-}
-
-function renderSingleRun(run: ProgressRun) {
-  const isLive = run.finishedAt === null;
-  const pct = run.total > 0 ? Math.min(1, run.processed / run.total) : 0;
-  const endTime = run.finishedAt ?? performance.now();
-  const elapsed = Math.max(0, endTime - run.startedAt);
-
-  toolbarProgressTime.textContent = formatDuration(elapsed);
-  toolbarProgressBar.style.width = `${(pct * 100).toFixed(1)}%`;
-  toolbarProgressPct.textContent = `${(pct * 100).toFixed(1)}%`;
-  toolbarProgress.classList.toggle("live", isLive);
-}
-
-function renderAggregateRun(runs: ProgressRun[]) {
-  let totalAll = 0;
-  let processedAll = 0;
-  let earliest = Infinity;
-
-  for (const r of runs) {
-    totalAll += r.total;
-    processedAll += r.processed;
-    if (r.startedAt < earliest) earliest = r.startedAt;
-  }
-
-  const pct = totalAll > 0 ? Math.min(1, processedAll / totalAll) : 0;
-  const elapsed = Math.max(0, performance.now() - earliest);
-
-  toolbarProgressTime.textContent = formatDuration(elapsed);
-  toolbarProgressBar.style.width = `${(pct * 100).toFixed(1)}%`;
-  toolbarProgressPct.textContent = `${(pct * 100).toFixed(1)}%`;
-  toolbarProgress.classList.add("live");
+  recalculateButton.disabled = done <= recalculationQueue.size;
+  toolbarProgress.style.display = runs.length ? "grid" : "none";
+  if (!runs.length) return;
+  const overall = percentage(processed, total, done === runs.length);
+  toolbarProgressBar.value = overall;
+  toolbarProgressPct.textContent = progressPercent.format(overall) + "%";
+  toolbarProgressCount.textContent = `Готово ${done} из ${runs.length}`
+    + (errors ? ` · Ошибок ${errors}` : "") + (stopped ? ` · Остановлено ${stopped}` : "")
+    + (recalculationQueue.size ? ` · В очереди на пересчёт ${recalculationQueue.size}` : "");
 }
 
 function formatDuration(ms: number): string {
@@ -2951,6 +3099,7 @@ function makeResizable(el: HTMLElement, card: VizCard) {
 // ---------- Удаление и активация ----------
 
 function removeVizCard(cardId: string) {
+  clearNativeCard(cardId);
   stopPieForCard(cardId);
   stopBusinessForCard(cardId);
   // Если это диаграмма — сначала удаляем связанные с ней карточки-легенды
@@ -3317,6 +3466,7 @@ function deleteSheet(sheetId: string): void {
 
   // Останавливаем все runs на этом листе
   for (const card of sheet.cards) {
+    clearNativeCard(card.id);
     stopPieForCard(card.id);
     stopBusinessForCard(card.id);
     stopBoxPlotForCard(card.id);
@@ -3357,6 +3507,7 @@ document.getElementById("sheet-tabs-add")?.addEventListener("click", () => {
 });
 
 function resetVizOptions() {
+  for (const id of nativeRedraw.keys()) clearNativeCard(id);
   for (const id of pieRuns.keys()) stopPieForCard(id);
   for (const id of businessRuns.keys()) stopBusinessForCard(id);
   // Останавливаем все runs
@@ -4104,6 +4255,27 @@ data-tooltip="Крайние значения диапазона входят в
     </div>
   `;
 
+  if (nativePreview && (card.vizId === "histogram" || card.vizId === "barchart")) {
+    const [min, max] = nativeRange(card);
+    const range = document.createElement("div");
+    range.className = "settings-block";
+    range.innerHTML = `<h5 class="settings-block-title">Интервалы CSV</h5>
+      <label>От <input class="settings-input" type="number" step="any" value="${min}" /></label>
+      <label>До <input class="settings-input" type="number" step="any" value="${max}" /></label>
+      <p class="settings-hint">Начальный диапазон оценён по предпросмотру.</p>`;
+    const [low, high] = [...range.querySelectorAll("input")];
+    const apply = () => {
+      if (!(high.valueAsNumber > low.valueAsNumber) || !Number.isFinite(high.valueAsNumber - low.valueAsNumber)) return;
+      card.settings.nativeRange = [low.valueAsNumber, high.valueAsNumber];
+      syncCardVisual(card);
+      scheduleSaveVizState();
+    };
+    low.addEventListener("change", apply);
+    high.addEventListener("change", apply);
+    settingsContent.append(range);
+  }
+
+
   // ---------- Заголовок ----------
   const titleInput = settingsContent.querySelector(
     '[data-setting="title"]',
@@ -4457,6 +4629,7 @@ data-tooltip="Крайние значения диапазона входят в
           s.buckets.splice(idx, 1);
           renderSettingsContent(cardId);
           scheduleSaveVizState();
+          if (nativePreview) syncCardVisual(card);
         });
       });
 
@@ -4701,7 +4874,8 @@ function assignColumnToSlot(card: VizCard, slotIndex: 0 | 1, idx: number) {
 // СИНХРОНИЗАЦИЯ ВИЗУАЛИЗАЦИИ КАРТОЧКИ
 // ============================================================
 
-function syncCardVisual(card: VizCard) {
+function syncCardVisual(card: VizCard, restart = false) {
+  clearNativeCard(card.id);
   stopPieForCard(card.id);
   stopBusinessForCard(card.id);
   if (card.vizId === "legend") {
@@ -4709,6 +4883,7 @@ function syncCardVisual(card: VizCard) {
     return;
   }
 
+  if (startNativeCard(card, restart)) return;
   const slot0 = card.settings.slots[0];
   const pie = pieMode(card.vizId);
   if (pie) {
@@ -4955,8 +5130,11 @@ function showPiePrompt(card: VizCard) {
 }
 
 function stopPieForCard(id: string) {
-  pieRuns.get(id)?.stop();
+  const run = pieRuns.get(id);
+  if (!run) return;
+  run.stop();
   pieRuns.delete(id);
+  unregisterProgressRun(id);
 }
 
 function runPieForCard(card: VizCard, mode: PieMode) {
@@ -4974,8 +5152,7 @@ function runPieForCard(card: VizCard, mode: PieMode) {
   content.className = "sift-pie-content";
   const plot = document.createElement("div");
   const status = document.createElement("p");
-  status.className = "sift-pie-status";
-  content.append(plot, status);
+  content.append(plot);
   body.replaceChildren(content);
   const renderer = new PieChartRenderer(plot);
   const data: PieData = { groups: new Map(), skipped: 0 };
@@ -5014,8 +5191,8 @@ function runPieForCard(card: VizCard, mode: PieMode) {
     const end = Math.min(processed + 10_000, rows.length);
     accumulatePie(data, rows, processed, end, mode, category.columnIndex, second?.columnIndex ?? -1);
     processed = end;
+    updateProgressRun(card.id, processed);
     if (processed < rows.length) {
-      status.textContent = `Обработано ${format.format(processed)} из ${format.format(rows.length)}`;
       frame = requestAnimationFrame(step);
       return;
     }
@@ -5024,10 +5201,11 @@ function runPieForCard(card: VizCard, mode: PieMode) {
       if (card.id === activeCardId) updatePieGroupOptions(card);
     }
     redraw();
+    finishProgressRun(card.id);
   };
   pieRuns.set(card.id, run);
+  registerProgressRun(card.id, rows.length, status);
   if (card.id === activeCardId) updatePieGroupOptions(card);
-  status.textContent = "Подсчёт долей…";
   observer.observe(body);
   frame = requestAnimationFrame(step);
 }
@@ -5201,7 +5379,8 @@ function runBusinessForCard(card: VizCard, mode: BusinessMode) {
   const content = document.createElement("div");
   content.className = `business-chart business-chart-${mode}`;
   body.replaceChildren(content);
-  const renderer = new BusinessChartRenderer(content, mode);
+  const details = document.createElement("div");
+  const renderer = new BusinessChartRenderer(content, mode, details);
   const data = new BusinessData();
   const metric = mode === "scatter" ? "Строки данных" : businessMetric(card);
 
@@ -5227,7 +5406,7 @@ function runBusinessForCard(card: VizCard, mode: BusinessMode) {
       cancelAnimationFrame(frame);
     },
   });
-  registerProgressRun(card.id, rows.length);
+  registerProgressRun(card.id, rows.length, details);
   observer.observe(body);
   const step = (now: number) => {
     const deadline = performance.now() + 6;
@@ -5249,7 +5428,393 @@ function runBusinessForCard(card: VizCard, mode: BusinessMode) {
   frame = requestAnimationFrame(step);
 }
 
+const compactBinBoundary = new Intl.NumberFormat("ru-RU", { notation: "compact", maximumSignificantDigits: 3 });
+
+
+function nativeBoxState(group: NonNullable<NativeSnapshot["extra"]>["groups"][number]): BoxPlotChunkResult | null {
+  const [, , count, total, min, max, , sample] = group;
+  if (count < 5 || !sample.length) return null;
+  const sorted = [...sample].sort((a, b) => a - b);
+  const quantile = (p: number) => {
+    const index = (sorted.length - 1) * p;
+    const low = sorted[Math.floor(index)];
+    return low * (1 - index % 1) + sorted[Math.ceil(index)] * (index % 1);
+  };
+  const q1 = quantile(0.25), median = quantile(0.5), q3 = quantile(0.75);
+  const iqr = q3 - q1;
+  const lowerFence = q1 - 1.5 * iqr, upperFence = q3 + 1.5 * iqr;
+  const lowerOutliers = sorted.filter(value => value < lowerFence);
+  const upperOutliers = sorted.filter(value => value > upperFence);
+  return { processed: count, total: count, count, done: true, q1, median, q3, iqr, min, max,
+    mean: total === null ? 0 : total / count, lowerFence, upperFence,
+    lowerOutliers, upperOutliers, lowerOutlierCount: lowerOutliers.length, upperOutlierCount: upperOutliers.length };
+}
+
+function nativeExtraDrawer(card: VizCard, spec: NonNullable<ChartRequest["extra"]>, content: HTMLElement, details: HTMLElement) {
+  const settings = card.settings;
+  const kind = spec.kind;
+  const [x, y] = settings.slots;
+  const mode = businessMode(card.vizId);
+  const pie = pieMode(card.vizId);
+  const pieRenderer = pie ? new PieChartRenderer(content) : undefined;
+  const ranking = mode && isRankingMode(mode) ? new BusinessChartRenderer(content, mode, details) : undefined;
+  if (ranking) content.classList.add("business-chart");
+  if (pie) content.classList.add("sift-pie-content");
+  let pieGroups: string[] = [];
+  if (pie === "compare") {
+    pieRuns.set(card.id, { groups: pieGroups, redraw: () => {}, stop: () => {} });
+  }
+  const canvas = document.createElement("canvas");
+  const horizontal = card.vizId.startsWith("barchart");
+  const rangeBar = kind === "buckets" && horizontal ? new BarChartRenderer(canvas) : undefined;
+  const rangeHistogram = kind === "buckets" && !horizontal ? new HistogramRenderer(canvas) : undefined;
+  const grouped = kind === "grouped" ? (horizontal
+    ? new GroupedBarChartRenderer(canvas) : new GroupedHistogramRenderer(canvas)) : undefined;
+  const box = kind === "box" && !y ? new BoxPlotRenderer(canvas) : undefined;
+  const groupedBox = kind === "box" && y ? new GroupedBoxPlotRenderer(canvas) : undefined;
+  if (rangeBar || rangeHistogram || grouped || box || groupedBox) content.append(canvas);
+  const format = new Intl.NumberFormat("ru-RU");
+  let boxSnapshot: NativeSnapshot | undefined;
+  let boxStates: (BoxPlotChunkResult | null)[] = [];
+  return (snapshot: NativeSnapshot) => {
+    const aggregate = snapshot.extra;
+    if (!aggregate) return "";
+    const groups = aggregate.groups;
+    const valid = groups.reduce((count, group) => count + group[2], 0);
+    const skipped = aggregate.missing + snapshot.invalidWidth;
+    const note = (aggregate.omitted ? " · Сверх лимита категорий: " + format.format(aggregate.omitted) : "")
+      + (skipped ? " · Пропущено " + format.format(skipped) : "");
+    if (pie && pieRenderer) {
+      const data: PieData = { groups: new Map(), skipped };
+      for (const [name, category, , value] of groups) {
+        if (value === null) continue;
+        let categories = data.groups.get(name);
+        if (!categories) data.groups.set(name, categories = new Map());
+        categories.set(category, value);
+      }
+      const config = pieSettings(card);
+      if (pie === "compare") {
+        const names = pieGroupNames(data);
+        if (names.length !== pieGroups.length || names.some((name, i) => name !== pieGroups[i])) {
+          pieGroups.splice(0, pieGroups.length, ...names);
+          if (card.id === activeCardId) updatePieGroupOptions(card);
+        }
+      }
+      const selected = pie === "compare" ? selectedPieGroups(card, pieGroups) : [""];
+      pieRenderer.draw(pieSeries(data, selected, config.topN), {
+        hole: pie === "sum", labels: config.labels, showLegend: settings.showLegend, precision: settings.precision,
+      });
+      return note + (pie === "compare" && selected.length < 2 ? " · Для сравнения нужны две группы" : "");
+    }
+    if (ranking && mode) {
+      const data = new BusinessData();
+      data.valid = valid; data.skipped = skipped;
+      for (const [, name, count, total] of groups) if (total !== null) data.groups.set(name, { total, count });
+      const bs = businessSettings(card);
+      const axes = businessAxisNames(card, mode);
+      ranking.draw(data, mode, bs, { axes: [bs.axisX?.trim() || axes[0], bs.axisY?.trim() || axes[1]],
+        metric: businessMetric(card), precision: settings.precision, showGrid: settings.showGrid,
+        showLegend: settings.showLegend, showAxisLabels: settings.showAxisLabels });
+      return note;
+    }
+    if (kind === "summary") {
+      const group = groups[0];
+      if (!group) { content.textContent = "Нет числовых значений"; return note; }
+      const [, , count, total, min, max] = group;
+      const decimal = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: settings.precision });
+      const items = [["Числовых значений", format.format(count)], ["Минимум", decimal.format(min)],
+        ["Максимум", decimal.format(max)], ["Среднее", total === null ? "—" : decimal.format(total / count)]];
+      content.replaceChildren();
+      const list = document.createElement("dl");
+      list.className = "native-summary";
+      for (const [label, value] of items) {
+        const term = document.createElement("dt"), metric = document.createElement("dd");
+        term.textContent = label; metric.textContent = value;
+        list.append(term, metric);
+      }
+      content.append(list);
+      return note;
+    }
+    const opts = {
+      showGrid: settings.showGrid, showAxisLabels: settings.showAxisLabels, precision: settings.precision, showProgress: false,
+      legendText: settings.showLegend ? settings.legendText.trim() || x?.name : undefined,
+    };
+    const a = settings.showAxisLabels ? x?.legendText.trim() || x?.name || "" : "";
+    const b = settings.showAxisLabels ? settings.yLabelOverride.trim() : "";
+    const w = content.clientWidth, h = content.clientHeight;
+    if (rangeBar || rangeHistogram || grouped) {
+      const labels = settings.buckets.map(bucket => getBucketLabel(bucket, settings.bucketsShowName));
+      const other = settings.buckets.findIndex(bucket => bucket.operator === "other");
+      const outside = groups.reduce((count, group) => count + (group[6][labels.length] ?? 0), 0);
+      const values = (group: typeof groups[number] | undefined, i: number) =>
+        group?.[6][i === other ? labels.length : i] ?? 0;
+      const totals = labels.map((_, i) => values(groups[0], i));
+      if (rangeBar) {
+        rangeBar.resize(w, h);
+        rangeBar.draw({ categories: labels.map((label, i) => ({ label, value: totals[i] })), metricLabel: "Частота" },
+          { ...opts, xLabel: b, yLabel: a, showProgress: false, preserveOrder: true });
+      }
+      if (rangeHistogram) {
+        rangeHistogram.resize(w, h);
+        rangeHistogram.draw({ bins: labels.length, counts: totals, min: 0, max: labels.length,
+          processed: snapshot.rows, total: snapshot.rows, underflow: 0, overflow: 0, done: snapshot.done },
+          { ...opts, xLabel: a, yLabel: b, binLabels: labels, showProgress: false });
+      }
+      if (grouped) {
+        const sorted = [...groups].sort((left, right) => right[2] - left[2]);
+        const ordinal = y && currentData?.columnTypes[y.columnIndex]?.type === "ordinal"
+          ? orderOrdinalValues(sorted.map(group => group[1])) : undefined;
+        if (ordinal) sorted.sort((left, right) => ordinal.indexOf(left[1]) - ordinal.indexOf(right[1]));
+        const selected = settings.topN > 0 ? sorted.slice(0, settings.topN) : sorted;
+        grouped.resize(w, h);
+        grouped.draw({ counts: labels.flatMap((_, i) => selected.map(group => values(group, i))),
+          numBuckets: labels.length, numCategories: selected.length, outOfBuckets: other < 0 ? outside : 0,
+          processed: snapshot.rows, total: snapshot.rows, done: snapshot.done },
+          { ...opts, xLabel: horizontal ? b : a, yLabel: horizontal ? a : b,
+            renderMode: settings.renderMode, showLegend: settings.showLegend, binLabels: labels,
+            seriesNames: selected.map(group => group[1]) });
+      }
+      return note + (outside && other < 0 ? " · Вне диапазонов " + format.format(outside) : "");
+    }
+    if (box || groupedBox) {
+      const selected = [...groups].filter(group => group[2] >= 5).sort((l, r) => r[2] - l[2]).slice(0, 24);
+      if (boxSnapshot !== snapshot) {
+        boxStates = selected.map(nativeBoxState);
+        boxSnapshot = snapshot;
+      }
+      const bo = { ...opts, scaleMode: settings.scaleMode, showMean: settings.showMean,
+        showRawPoints: settings.showRawPoints, notch: settings.notch };
+      if (box) {
+        const orientation = card.vizId === "boxplot-horizontal" ? "horizontal" : "vertical";
+        box.resize(w, h);
+        box.draw(boxStates[0] ?? null, { ...bo, orientation, xLabel: orientation === "horizontal" ? a : b,
+          yLabel: orientation === "horizontal" ? b : a, rawData: new Float64Array(selected[0]?.[7] ?? []) });
+      }
+      if (groupedBox) {
+        groupedBox.resize(w, h);
+        groupedBox.draw(boxStates, { ...bo, categoryNames: selected.map(group => group[1]),
+          hiddenGroupCount: groups.filter(group => group[2] >= 5).length - selected.length,
+          xLabel: b, yLabel: a, showLegend: settings.showLegend,
+          rawDataByGroup: selected.map(group => new Float64Array(group[7])) });
+      }
+      if (!selected.length) return note + " · Нужно не менее 5 значений на группу";
+      if (selected.some(group => group[2] > group[7].length)) return note + " · Квартили и выбросы по выборке";
+    }
+    return note;
+  };
+}
+
+function startNativeCard(card: VizCard, restart: boolean): boolean {
+  if (!nativePreview) return false;
+  const id = nativePreview.id;
+  const [x, y] = card.settings.slots;
+  const mode = businessMode(card.vizId);
+  const histogram = card.vizId === "histogram";
+  const bars = card.vizId === "barchart";
+  const body = document.getElementById(card.id)?.querySelector<HTMLElement>(".viz-card-body");
+  if (!body) return true;
+  const settings = card.settings;
+  const pie = pieMode(card.vizId);
+  const grouped = card.vizId === "histogram-grouped" || card.vizId === "barchart-grouped";
+  const ranges = grouped || card.vizId.endsWith("-buckets");
+  const box = card.vizId.startsWith("boxplot");
+  const ranking = mode && isRankingMode(mode);
+  const secondRequired = grouped || card.vizId === "boxplot-grouped" || mode === "scatter"
+    || (pie && pie !== "count") || ((mode === "trend" || ranking) && businessSettings(card).aggregation !== "count");
+  if (!x || (secondRequired && !y)) {
+    body.innerHTML = buildVizSVG(card);
+    return true;
+  }
+  const args: ChartRequest = {
+    hist: -1, min: 0, max: 1, bins: 20, date: -1, sum: -1, period: "month", scatterX: -1, scatterY: -1,
+  };
+  if (histogram || bars) {
+    const [min, max] = nativeRange(card);
+    args.hist = x.columnIndex; args.min = min; args.max = max; args.bins = settings.bins;
+  } else if (mode === "trend") {
+    const options = businessSettings(card);
+    args.date = x.columnIndex; args.period = options.period;
+    args.sum = options.aggregation === "count" ? -1 : y!.columnIndex;
+  } else if (mode === "scatter") {
+    args.scatterX = x.columnIndex; args.scatterY = y!.columnIndex;
+  } else {
+    const kind = grouped ? "grouped" : ranges ? "buckets" : box ? "box"
+      : pie === "compare" ? "pie-compare" : pie === "sum" ? "pie-sum"
+      : pie === "count" ? "pie-count" : ranking ? "ranking" : "summary";
+    const second = (pie === "count" || (ranking && businessSettings(card).aggregation === "count"))
+      ? -1 : y?.columnIndex ?? -1;
+    args.extra = { kind, first: x.columnIndex, second };
+    if (ranges) {
+      const specs: [number, number, number][] = settings.buckets.map(bucket =>
+        [bucket.value1 === null || (bucket.operator === "range" && bucket.value2 === null)
+          ? -1 : opToCode(bucket.operator), bucket.value1 ?? 0, bucket.value2 ?? 0]);
+      if (!settings.buckets.some(bucket => bucket.operator === "other" ||
+        (bucket.value1 !== null && (bucket.operator !== "range" || bucket.value2 !== null)))) {
+        body.textContent = "Задайте хотя бы один диапазон в настройках карточки.";
+        return true;
+      }
+      args.extra.ranges = specs;
+    }
+  }
+
+  const details = document.createElement("div");
+  const info = document.createElement("p");
+  info.className = "native-card-status";
+  info.textContent = "Ожидает расчёта…";
+  details.append(info);
+  const content = document.createElement("div");
+  content.className = "native-card-plot" + (mode === "trend" || mode === "scatter" ? " business-chart" : "");
+  body.replaceChildren(content);
+  registerProgressRun(card.id, nativePreview.fileBytes, details);
+  let latest: NativeSnapshot | undefined;
+  let histogramRenderer: HistogramRenderer | undefined;
+  let barRenderer: BarChartRenderer | undefined;
+  let businessRenderer: BusinessChartRenderer | undefined;
+  const drawExtra = args.extra ? nativeExtraDrawer(card, args.extra, content, details) : undefined;
+  if (histogram || bars) {
+    const canvas = document.createElement("canvas");
+    content.append(canvas);
+    if (histogram) {
+      histogramRenderer = new HistogramRenderer(canvas);
+    } else {
+      const renderer = new BarChartRenderer(canvas);
+      barRenderer = renderer;
+      canvas.addEventListener("mousemove", event => {
+        const rect = canvas.getBoundingClientRect();
+        const hit = renderer.hitTest(event.clientX - rect.left, event.clientY - rect.top);
+        canvas.title = hit ? `${hit.label} · ${hit.value.toLocaleString("ru-RU")} строк` : "";
+      });
+    }
+  } else if (mode === "trend" || mode === "scatter") {
+    businessRenderer = new BusinessChartRenderer(content, mode, details);
+  }
+  const redraw = () => {
+    if (!latest || !content.clientWidth || !content.clientHeight) return;
+    if (drawExtra) {
+      const note = drawExtra(latest);
+      info.textContent = nativeCardProgress(latest) + note;
+      return;
+    }
+    const h = latest.histogram;
+    if (h && (histogramRenderer || barRenderer)) {
+      const opts = { xLabel: x.legendText.trim() || x.name, yLabel: settings.yLabelOverride.trim() || "Частота",
+        legendText: settings.showLegend ? settings.legendText.trim() || x.name : undefined,
+        precision: settings.precision, showGrid: settings.showGrid, showAxisLabels: settings.showAxisLabels };
+      if (histogramRenderer) {
+        histogramRenderer.resize(content.clientWidth, content.clientHeight);
+        histogramRenderer.draw({ bins: h.counts.length, counts: h.counts, min: h.min, max: h.max,
+          processed: latest.rows, total: latest.done ? latest.rows : 0, underflow: h.below, overflow: h.above, done: latest.done },
+          { ...opts, showProgress: false });
+      } else if (barRenderer) {
+        const width = (h.max - h.min) / h.counts.length;
+        barRenderer.resize(content.clientWidth, content.clientHeight);
+        const boundary = new Intl.NumberFormat("ru-RU", {
+          minimumFractionDigits: settings.precision, maximumFractionDigits: settings.precision,
+        });
+        const categories = h.counts.map((value, i) => {
+          const lo = h.min + width * i;
+          const hi = i === h.counts.length - 1 ? h.max : h.min + width * (i + 1);
+          const shortLo = compactBinBoundary.format(lo);
+          const shortHi = compactBinBoundary.format(hi);
+          const suffix = compactBinBoundary.formatToParts(hi).find(part => part.type === "compact")?.value;
+          const start = suffix && shortLo.endsWith(suffix)
+            ? shortLo.slice(0, -suffix.length).trimEnd()
+            : shortLo;
+          return {
+            label: `${boundary.format(lo)} – ${boundary.format(hi)}`,
+            shortLabel: shortLo !== shortHi ? `${start}–${shortHi}` : undefined,
+            value,
+          };
+        });
+        barRenderer.draw({ categories, metricLabel: "Частота" }, {
+          ...opts,
+          xLabel: settings.showAxisLabels ? opts.yLabel : "",
+          yLabel: settings.showAxisLabels ? opts.xLabel : "",
+          preserveOrder: true,
+          showProgress: false,
+        });
+      }
+      return;
+    }
+    if (!businessRenderer || (mode !== "trend" && mode !== "scatter")) return;
+    const data = new BusinessData();
+    if (latest.trend) {
+      data.skipped = latest.trend.missing + latest.invalidWidth;
+      for (const [day, total, count] of latest.trend.points) {
+        data.groups.set(day * 86_400_000, { total, count });
+        data.valid += count;
+      }
+    }
+    if (latest.scatter) {
+      data.valid = latest.scatter.valid;
+      data.skipped = latest.scatter.missing + latest.invalidWidth;
+      const { domain } = latest.scatter;
+      if (domain.length === 4) [data.minX, data.maxX, data.minY, data.maxY] = domain;
+      for (const [px, py] of latest.scatter.points) data.points.push({ x: px, y: py });
+    }
+    const bs = businessSettings(card);
+    const axes = businessAxisNames(card, mode);
+    businessRenderer.draw(data, mode, bs, {
+      axes: [bs.axisX?.trim() || axes[0], bs.axisY?.trim() || axes[1]],
+      metric: mode === "scatter" ? "Выборка пар" : businessMetric(card),
+      precision: settings.precision, showGrid: settings.showGrid,
+      showLegend: settings.showLegend, showAxisLabels: settings.showAxisLabels,
+    });
+  };
+  const observer = new ResizeObserver(redraw);
+  observer.observe(content);
+  nativeRedraw.set(card.id, { redraw, stop: () => observer.disconnect() });
+  scheduleNative(card.id, id, args, message => {
+    if (message.type === "snapshot") {
+      latest = message;
+      updateProgressRun(card.id, message.bytes, message.fileBytes);
+      const run = progressRuns.get(card.id);
+      if (run && message.elapsedMs !== undefined) run.startedAt = performance.now() - message.elapsedMs;
+      if (message.done) finishProgressRun(card.id);
+      info.textContent = nativeCardProgress(message)
+        + (message.histogram ? " · Вне диапазона " + (message.histogram.above + message.histogram.below).toLocaleString("ru-RU")
+          + " · Без числа " + message.histogram.missing.toLocaleString("ru-RU") : "");
+      redraw();
+    } else if (message.type === "error") {
+      info.textContent = message.message;
+      finishProgressRun(card.id, "error");
+    } else if (message.type === "cancelled") {
+      info.textContent = "Измените поле или параметры для нового расчёта.";
+      finishProgressRun(card.id, "cancelled");
+    }
+  }, restart);
+  return true;
+}
+
+function nativeCardProgress(message: NativeSnapshot) {
+  return message.rows.toLocaleString("ru-RU") + " строк"
+    + (message.checkpointFailed ? " · Не удалось сохранить ход расчёта" : "");
+}
+
+function nativeRange(card: VizCard): [number, number] {
+  if (card.settings.nativeRange) return card.settings.nativeRange;
+  const index = card.settings.slots[0]?.columnIndex ?? -1;
+  const values = (nativePreview?.rows ?? []).map(row => row[index]?.trim()).filter(Boolean).map(Number).filter(Number.isFinite);
+  if (!values.length) return [0, 100];
+  const lo = Math.min(...values), hi = Math.max(...values);
+  const width = hi - lo || Math.abs(hi) || 1;
+  const bounds: [number, number] = [Math.min(0, lo - width), Math.max(1, hi + width)];
+  return Number.isFinite(bounds[1] - bounds[0]) ? bounds : [0, 100];
+}
+
+function clearNativeCard(id: string) {
+  cancelNativeCard(id);
+  const run = nativeRedraw.get(id);
+  if (!run) return;
+  run.stop();
+  nativeRedraw.delete(id);
+  unregisterProgressRun(id);
+}
+
 function redrawActive(card: VizCard) {
+  const streamed = nativeRedraw.get(card.id);
+  if (streamed) { streamed.redraw(); return; }
+
   if (businessMode(card.vizId)) {
     businessRuns.get(card.id)?.redraw();
     return;
@@ -5473,6 +6038,7 @@ function runBucketedHistogramForCard(card: VizCard) {
 
     if (!state) {
       renderer.draw(null, {
+        showProgress: false,
         xLabel: getXLabel(),
         yLabel: getYLabel(),
         legendText: getLegendText(),
@@ -5486,6 +6052,7 @@ function runBucketedHistogramForCard(card: VizCard) {
     }
 
     renderer.draw(toHistogramState(state), {
+      showProgress: false,
       xLabel: getXLabel(),
       yLabel: getYLabel(),
       legendText: getLegendText(),
@@ -5785,6 +6352,7 @@ function runBucketedBarChartForCard(card: VizCard) {
 
     if (!state) {
       renderer.draw(null, {
+        showProgress: false,
         xLabel: getXLabel(),
         yLabel: getYLabel(),
         legendText: getLegendText(),
@@ -5805,6 +6373,7 @@ function runBucketedBarChartForCard(card: VizCard) {
     renderer.draw(
       { categories, metricLabel: "Частота" },
       {
+        showProgress: false,
         xLabel: getXLabel(),
         yLabel: getYLabel(),
         legendText: getLegendText(),
@@ -6274,6 +6843,7 @@ function runHistogramForCard(card: VizCard) {
     if (!state) {
       currentLabels = [];
       renderer.draw(null, {
+        showProgress: false,
         xLabel: getXLabel(),
         yLabel: getYLabel(),
         legendText: getLegendText(),
@@ -6288,6 +6858,7 @@ function runHistogramForCard(card: VizCard) {
     const { filtered, labels } = applyTopN(state);
     currentLabels = labels;
     renderer.draw(filtered, {
+      showProgress: false,
       xLabel: getXLabel(),
       yLabel: getYLabel(),
       legendText: getLegendText(),
@@ -6642,6 +7213,7 @@ function runGroupedBarChartForCard(card: VizCard) {
       card.settings.showLegend && names.length <= MAX_INLINE_LEGEND_ITEMS;
 
     renderer.draw(state, {
+      showProgress: false,
       xLabel: getXLabel(),
       yLabel: getYLabel(),
       showGrid: card.settings.showGrid,
@@ -7001,6 +7573,7 @@ function runGroupedHistogramForCard(card: VizCard) {
       card.settings.showLegend && names.length <= MAX_INLINE_LEGEND_ITEMS;
 
     renderer.draw(state, {
+      showProgress: false,
       xLabel: getXLabel(),
       yLabel: getYLabel(),
       showGrid: card.settings.showGrid,
@@ -7743,6 +8316,7 @@ function runBoxPlotForCard(card: VizCard) {
 
     try {
       renderer.draw(state, {
+        showProgress: false,
         xLabel: getXLabel(),
         yLabel: getYLabel(),
         legendText: getLegendText(),
@@ -8166,6 +8740,7 @@ function runGroupedBoxPlotForCard(card: VizCard) {
       renderer.draw(run.states, {
         categoryNames: groupNames,
         hiddenGroupCount,
+        showProgress: false,
         xLabel: getXLabel(),
         yLabel: getYLabel(),
         showLegend: card.settings.showLegend && groupNames.length <= MAX_INLINE_LEGEND_ITEMS,
@@ -8493,6 +9068,7 @@ function runBarChartForCard(card: VizCard) {
     run.lastData = data;
 
     renderer.draw(data, {
+      showProgress: false,
       xLabel: getXLabel(),
       yLabel: getYLabel(),
       legendText: getLegendText(),

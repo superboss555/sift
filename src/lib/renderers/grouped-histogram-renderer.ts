@@ -6,6 +6,7 @@ export interface GroupedHistogramDrawOptions {
   yLabel?: string;
   showGrid?: boolean;
   showAxisLabels?: boolean;
+  showProgress?: boolean;
   /** Рисовать ли легенду серий. Имена серий при этом всё равно
    *  передаются в `seriesNames` — они нужны для tooltip. */
   showLegend?: boolean;
@@ -308,29 +309,31 @@ export class GroupedHistogramRenderer {
     }
 
     // Прогресс-бар
-    const progress = state.total > 0 ? state.processed / state.total : 0;
-    ctx.fillStyle = "#eef2f6";
-    ctx.fillRect(padL, H - 3, plotW, 2);
-    ctx.fillStyle = "#4a9eff";
-    ctx.fillRect(padL, H - 3, plotW * progress, 2);
+    if (opts.showProgress !== false) {
+      const progress = state.total > 0 ? state.processed / state.total : 0;
+      ctx.fillStyle = "#eef2f6";
+      ctx.fillRect(padL, H - 3, plotW, 2);
+      ctx.fillStyle = "#4a9eff";
+      ctx.fillRect(padL, H - 3, plotW * progress, 2);
 
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "10px ui-monospace, monospace";
-    ctx.textAlign = "right";
-    ctx.textBaseline = "bottom";
-    ctx.fillText(
-      `${(progress * 100).toFixed(1)}% · ${state.processed.toLocaleString("ru-RU")} из ${state.total.toLocaleString("ru-RU")}`,
-      padL + plotW,
-      H - 6,
-    );
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "10px ui-monospace, monospace";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(
+        `${(progress * 100).toFixed(1)}% · ${state.processed.toLocaleString("ru-RU")} из ${state.total.toLocaleString("ru-RU")}`,
+        padL + plotW,
+        H - 6,
+      );
 
-    // Σ — сумма отрисованных / общее число обработанных — слева
-    let sumCounts = 0;
-    for (const c of state.counts) sumCounts += c;
-    ctx.textAlign = "left";
-    const sumText = `Σ ${sumCounts.toLocaleString("ru-RU")} / ${state.total.toLocaleString("ru-RU")}`;
-    ctx.fillStyle = sumCounts === state.total ? "#16a34a" : "#dc2626";
-    ctx.fillText(sumText, padL, H - 6);
+      // Σ — сумма отрисованных / общее число обработанных — слева
+      let sumCounts = 0;
+      for (const c of state.counts) sumCounts += c;
+      ctx.textAlign = "left";
+      const sumText = `Σ ${sumCounts.toLocaleString("ru-RU")} / ${state.total.toLocaleString("ru-RU")}`;
+      ctx.fillStyle = sumCounts === state.total ? "#16a34a" : "#dc2626";
+      ctx.fillText(sumText, padL, H - 6);
+    }
 
     this.hasData = true;
     this.lastPlot = {

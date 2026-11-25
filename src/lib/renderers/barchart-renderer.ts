@@ -1,5 +1,6 @@
 export interface BarChartCategory {
   label: string;
+  shortLabel?: string;
   value: number;
 }
 
@@ -23,6 +24,7 @@ export interface BarChartDrawOptions {
   processed?: number;
   total?: number;
   outOfBuckets?: number;
+  showProgress?: boolean;
 }
 
 export interface BarChartHitInfo {
@@ -73,8 +75,10 @@ export class BarChartRenderer {
     const showAxisLabels = opts.showAxisLabels !== false;
     const precision = typeof opts.precision === "number" ? opts.precision : 0;
 
-    const AXIS_FONT = "12px -apple-system, sans-serif";
-    const AXIS_COLOR = "#000000";
+    const axisFontSize = W >= 560 ? 14 : 13;
+    const AXIS_FONT = `${axisFontSize}px -apple-system, sans-serif`;
+    const AXIS_COLOR = "#1e293b";
+    const showProgress = opts.showProgress !== false;
 
     // ---- Отбор категорий ----
     let cats: BarChartCategory[] = [];
@@ -88,23 +92,16 @@ export class BarChartRenderer {
       }
     }
 
-    // ---- padL: полоса подписи оси Y + метки категорий ----
-    const axisYLabelH = opts.yLabel ? 22 : 0;
-    let padL = 60;
-    if (showAxisLabels && cats.length > 0) {
-      ctx.font = AXIS_FONT;
-      let maxLabelW = 0;
-      for (const c of cats) {
-        const w = ctx.measureText(c.label).width;
-        if (w > maxLabelW) maxLabelW = w;
-      }
-      padL = axisYLabelH + Math.ceil(maxLabelW) + 16;
-      if (padL < 60) padL = 60;
-    } else {
-      padL = axisYLabelH + 40;
-    }
-
-    const padR = 18;
+    const axisYLabelH = opts.yLabel ? 24 : 0;
+    const labelShare = W < 340 ? 0.52 : 0.44;
+    const labelBudget = Math.max(24, Math.floor(W * labelShare) - axisYLabelH - 12);
+    ctx.font = AXIS_FONT;
+    const categoryLabels = showAxisLabels ? cats.map(({ label, shortLabel }) =>
+      fitText(ctx, ctx.measureText(label).width > labelBudget ? shortLabel ?? label : label, labelBudget),
+    ) : [];
+    const labelWidth = Math.max(0, ...categoryLabels.map(label => ctx.measureText(label).width));
+    const padL = axisYLabelH + Math.ceil(labelWidth) + 12;
+    const padR = 12;
 
     // ---- Резерв места сверху под легенду ----
     const hasLegend = !!opts.legendText;
@@ -114,10 +111,12 @@ export class BarChartRenderer {
     const LEGEND_H = hasLegend ? 22 : 0;
     const LEGEND_GAP = hasLegend ? 6 : 0;
 
-    const padT = 18 + LEGEND_H + LEGEND_GAP;
+    const padT = 10 + LEGEND_H + LEGEND_GAP;
 
-    const axisXLabelH = opts.xLabel ? 20 : 0;
-     const padB = 12 + 14 + 6 + axisXLabelH + 10 + 12;
+    const tickBand = axisFontSize + 12;
+    const axisXLabelH = opts.xLabel ? axisFontSize + 8 : 0;
+    const progressBand = showProgress ? 20 : 0;
+    const padB = tickBand + axisXLabelH + progressBand + 4;
 
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
@@ -153,15 +152,25 @@ export class BarChartRenderer {
     const total = cats.reduce((s, c) => s + c.value, 0);
 
     const slotH = plotH / cats.length;
-    const barH = Math.max(4, slotH - 4);
+    const barH = Math.min(32, slotH * 0.75);
+
+    ctx.font = AXIS_FONT;
+    const formatTick = (value: number) => Math.abs(value) >= 1e6
+      ? compactCount.format(value)
+      : formatNumberPrecise(value, precision);
+    const tickCount = [5, 2, 1].find(count =>
+      niceMax / count >= 10 ** -precision && plotW / count >= Math.max(...Array.from({ length: count + 1 }, (_, i) =>
+        ctx.measureText(formatTick(niceMax * i / count)).width,
+      )) + 18,
+    ) ?? 1;
 
     // ---- Сетка ----
     if (showGrid) {
       ctx.strokeStyle = "rgba(148, 163, 184, 0.28)";
       ctx.lineWidth = 1;
       ctx.setLineDash([4, 4]);
-      for (let i = 1; i < 5; ++i) {
-        const x = padL + (plotW * i) / 5;
+      for (let i = 1; i <= tickCount; ++i) {
+        const x = padL + (plotW * i) / tickCount;
         ctx.beginPath();
         ctx.moveTo(x, padT);
         ctx.lineTo(x, padT + plotH);
@@ -173,6 +182,7 @@ export class BarChartRenderer {
     // ---- Столбики ----
     for (let i = 0; i < cats.length; ++i) {
       const c = cats[i];
+      if (c.value <= 0) continue;
       const barW = (c.value / niceMax) * plotW;
       const y = padT + i * slotH + (slotH - barH) / 2;
 
@@ -184,19 +194,20 @@ export class BarChartRenderer {
 
       ctx.strokeStyle = accentDark;
       ctx.lineWidth = 1;
-      ctx.strokeRect(padL + 0.5, y + 0.5, Math.max(0, barW - 1), barH - 1);
+      if (barW > 1 && barH > 1) ctx.strokeRect(padL + 0.5, y + 0.5, barW - 1, barH - 1);
     }
 
     // ---- X-подписи (числовые тики частот) ----
     if (showAxisLabels) {
       ctx.fillStyle = AXIS_COLOR;
       ctx.font = AXIS_FONT;
-      ctx.textAlign = "center";
       ctx.textBaseline = "top";
-      for (let i = 0; i <= 5; ++i) {
-        const x = padL + (plotW * i) / 5;
-        const v = (niceMax * i) / 5;
-        ctx.fillText(formatNumberPrecise(v, precision), x, padT + plotH + 12);
+      for (let i = 0; i <= tickCount; ++i) {
+        const x = padL + (plotW * i) / tickCount;
+        const label = formatTick(niceMax * i / tickCount);
+        const halfWidth = ctx.measureText(label).width / 2;
+        ctx.textAlign = "center";
+        ctx.fillText(label, Math.max(halfWidth + 4, Math.min(x, W - halfWidth - 4)), padT + plotH + 8);
       }
     }
 
@@ -207,22 +218,22 @@ export class BarChartRenderer {
       ctx.textAlign = "right";
       ctx.textBaseline = "middle";
 
-      const maxVisible = Math.max(1, Math.floor(plotH / 18));
-      const step = Math.max(1, Math.ceil(cats.length / maxVisible));
+      const step = Math.max(1, Math.ceil((axisFontSize + 5) / slotH));
 
-      for (let i = 0; i < cats.length; i += step) {
+      const peak = Math.max(0, cats.findIndex(c => c.value === maxVal));
+      for (let i = peak % step; i < cats.length; i += step) {
         const y = padT + i * slotH + slotH / 2;
-        ctx.fillText(cats[i].label, padL - 8, y);
+        ctx.fillText(categoryLabels[i], padL - 8, y);
       }
     }
 
     // ---- Название оси X ----
     if (opts.xLabel) {
       ctx.fillStyle = AXIS_COLOR;
-      ctx.font = "13px -apple-system, sans-serif";
+      ctx.font = AXIS_FONT;
       ctx.textAlign = "center";
       ctx.textBaseline = "bottom";
-      ctx.fillText(opts.xLabel, padL + plotW / 2, H - 22);
+      ctx.fillText(fitText(ctx, opts.xLabel, plotW), padL + plotW / 2, H - progressBand - 4);
     }
 
     // ---- Название оси Y ----
@@ -232,17 +243,20 @@ export class BarChartRenderer {
       ctx.translate(yLabelX, padT + plotH / 2);
       ctx.rotate(-Math.PI / 2);
       ctx.fillStyle = AXIS_COLOR;
-      ctx.font = "13px -apple-system, sans-serif";
+      ctx.font = AXIS_FONT;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(opts.yLabel, 0, 0);
+      const centerY = padT + plotH / 2;
+      const titleSpace = Math.min(centerY, H - centerY) * 2 - 8;
+      ctx.fillText(fitText(ctx, opts.yLabel, titleSpace), 0, 0);
       ctx.restore();
     }
 
     // ---- Легенда (НАД plot area, не перекрывает данные) ----
     if (hasLegend && opts.legendText) {
       ctx.font = LEGEND_FONT;
-      const textW = ctx.measureText(opts.legendText).width;
+      const legendLabel = fitText(ctx, opts.legendText, W - padR - LEGEND_PAD * 2 - LEGEND_SWATCH - 14);
+      const textW = ctx.measureText(legendLabel).width;
       const legendW = LEGEND_PAD * 2 + LEGEND_SWATCH + 6 + textW;
       const legendX = padL + plotW - legendW;
       const legendY = 8;
@@ -284,15 +298,28 @@ export class BarChartRenderer {
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.fillText(
-        opts.legendText,
+        legendLabel,
         swatchX + LEGEND_SWATCH + 6,
         legendY + LEGEND_H / 2,
       );
     }
 
-    // ============================================================
-    // Σ, полоса прогресса, процент
-    // ============================================================
+    if (showProgress) this.drawProgress(opts, padL, plotW, H, accent, total);
+
+    this.lastPlot = {
+      padL,
+      padT,
+      plotW,
+      plotH,
+      cats,
+      maxVal: niceMax,
+      total,
+    };
+    this.hasData = true;
+  }
+
+  private drawProgress(opts: BarChartDrawOptions, padL: number, plotW: number, H: number, accent: string, total: number) {
+    const ctx = this.ctx;
     const processed = opts.processed ?? total;
     const totalRows = opts.total ?? total;
     const progress = totalRows > 0 ? processed / totalRows : 0;
@@ -308,28 +335,16 @@ export class BarChartRenderer {
     ctx.font = "10px ui-monospace, monospace";
     ctx.textAlign = "right";
     ctx.textBaseline = "bottom";
-    ctx.fillText(
-      `${(progress * 100).toFixed(1)}% · ${processed.toLocaleString("ru-RU")} из ${totalRows.toLocaleString("ru-RU")}`,
-      padL + plotW,
-      H - 6,
-    );
+    const progressText = `${(progress * 100).toFixed(1)}% · ${processed.toLocaleString("ru-RU")} из ${totalRows.toLocaleString("ru-RU")}`;
+    ctx.fillText(progressText, padL + plotW, H - 6);
 
     // Σ — сумма отрисованных / общее число обработанных — слева
     ctx.textAlign = "left";
     const sumText = `Σ ${total.toLocaleString("ru-RU")} / ${totalRows.toLocaleString("ru-RU")}`;
     ctx.fillStyle = total === totalRows ? "#16a34a" : "#dc2626";
-    ctx.fillText(sumText, padL, H - 6);
-
-    this.lastPlot = {
-      padL,
-      padT,
-      plotW,
-      plotH,
-      cats,
-      maxVal: niceMax,
-      total,
-    };
-    this.hasData = true;
+    if (ctx.measureText(sumText).width + ctx.measureText(progressText).width + 12 <= plotW) {
+      ctx.fillText(sumText, padL, H - 6);
+    }
   }
 
   hitTest(mouseX: number, mouseY: number): BarChartHitInfo | null {
@@ -375,6 +390,15 @@ export class BarChartRenderer {
       padT + plotH / 2,
     );
   }
+}
+
+const compactCount = new Intl.NumberFormat("ru-RU", { notation: "compact", maximumFractionDigits: 1 });
+
+function fitText(ctx: CanvasRenderingContext2D, text: string, width: number): string {
+  if (ctx.measureText(text).width <= width) return text;
+  const characters = Array.from(text);
+  while (characters.length && ctx.measureText(characters.join("") + "…").width > width) characters.pop();
+  return characters.join("") + "…";
 }
 
 function niceCeil(x: number): number {

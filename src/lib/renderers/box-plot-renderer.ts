@@ -7,6 +7,7 @@ export interface BoxPlotDrawOptions {
   placeholder?: string;
   showGrid?: boolean;
   showAxisLabels?: boolean;
+  showProgress?: boolean;
   precision?: number;
   /** Прогресс: сколько обработано из скольких. */
   processed?: number;
@@ -177,7 +178,7 @@ export class BoxPlotRenderer {
 
     const padT = 20 + LEGEND_H + LEGEND_GAP;
     const axisXLabelH = opts.xLabel ? 20 : 0;
-    const padB = 12 + axisXLabelH + 20;
+    const padB = 12 + axisXLabelH + (opts.showProgress === false ? 6 : 20);
 
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
@@ -501,7 +502,7 @@ export class BoxPlotRenderer {
       ctx.font = "13px -apple-system, sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "bottom";
-      ctx.fillText(opts.xLabel, padL + plotW / 2, H - 22);
+      ctx.fillText(opts.xLabel, padL + plotW / 2, (H - (opts.showProgress === false ? 6 : 22)));
     }
 
     // ---- Y-подпись ----
@@ -519,33 +520,35 @@ export class BoxPlotRenderer {
     }
 
     // ---- Прогресс-полоса снизу ----
-    const processed = opts.processed ?? state.processed ?? 0;
-    const total = opts.total ?? state.total ?? 0;
-    const progress = total > 0 ? processed / total : 0;
+    if (opts.showProgress !== false) {
+      const processed = opts.processed ?? state.processed ?? 0;
+      const total = opts.total ?? state.total ?? 0;
+      const progress = total > 0 ? processed / total : 0;
 
-    ctx.fillStyle = "#eef2f6";
-    ctx.fillRect(padL, H - 3, plotW, 2);
-    ctx.fillStyle = accent;
-    ctx.fillRect(padL, H - 3, plotW * progress, 2);
+      ctx.fillStyle = "#eef2f6";
+      ctx.fillRect(padL, H - 3, plotW, 2);
+      ctx.fillStyle = accent;
+      ctx.fillRect(padL, H - 3, plotW * progress, 2);
 
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "10px ui-monospace, monospace";
-    ctx.textAlign = "right";
-    ctx.textBaseline = "bottom";
-    ctx.fillText(
-      `${(progress * 100).toFixed(1)}% · ${processed.toLocaleString("ru-RU")} из ${total.toLocaleString("ru-RU")}`,
-      padL + plotW,
-      H - 6,
-    );
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "10px ui-monospace, monospace";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(
+        `${(progress * 100).toFixed(1)}% · ${processed.toLocaleString("ru-RU")} из ${total.toLocaleString("ru-RU")}`,
+        padL + plotW,
+        H - 6,
+      );
 
-    // ---- Σ — сумма отрисованных / общее число обработанных — слева ----
-    // Формат и семантика совпадают с остальными рендерерами:
-    //   Σ <включено> / <всего>
-    // Зелёный — если всё включено, красный — если что-то отфильтровано.
-    ctx.textAlign = "left";
-    const sumText = `Σ ${state.count.toLocaleString("ru-RU")} / ${total.toLocaleString("ru-RU")}`;
-    ctx.fillStyle = state.count === total ? "#16a34a" : "#dc2626";
-    ctx.fillText(sumText, padL, H - 6);
+      // ---- Σ — сумма отрисованных / общее число обработанных — слева ----
+      // Формат и семантика совпадают с остальными рендерерами:
+      //   Σ <включено> / <всего>
+      // Зелёный — если всё включено, красный — если что-то отфильтровано.
+      ctx.textAlign = "left";
+      const sumText = `Σ ${state.count.toLocaleString("ru-RU")} / ${total.toLocaleString("ru-RU")}`;
+      ctx.fillStyle = state.count === total ? "#16a34a" : "#dc2626";
+      ctx.fillText(sumText, padL, H - 6);
+    }
 
     this.lastPlot = {
       padL,
@@ -636,7 +639,7 @@ export class BoxPlotRenderer {
 
     const padT = 20 + LEGEND_H + LEGEND_GAP;
     const axisXLabelH = opts.xLabel ? 20 : 0;
-    const padB = 12 + 16 + axisXLabelH + 20;
+    const padB = 12 + 16 + axisXLabelH + (opts.showProgress === false ? 6 : 20);
 
     // Крайние подписи тиков не должны обрезаться по краям канваса.
     if (showAxisLabels) {
@@ -964,7 +967,7 @@ export class BoxPlotRenderer {
       ctx.font = "13px -apple-system, sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "bottom";
-      ctx.fillText(opts.xLabel, padL + plotW / 2, H - 22);
+      ctx.fillText(opts.xLabel, padL + plotW / 2, (H - (opts.showProgress === false ? 6 : 22)));
     }
 
     // ---- Y-подпись (категория) ----
@@ -981,30 +984,32 @@ export class BoxPlotRenderer {
     }
 
     // ---- Прогресс-полоса ----
-    const processed = opts.processed ?? state.processed ?? 0;
-    const total = opts.total ?? state.total ?? 0;
-    const progress = total > 0 ? processed / total : 0;
+    if (opts.showProgress !== false) {
+      const processed = opts.processed ?? state.processed ?? 0;
+      const total = opts.total ?? state.total ?? 0;
+      const progress = total > 0 ? processed / total : 0;
 
-    ctx.fillStyle = "#eef2f6";
-    ctx.fillRect(padL, H - 3, plotW, 2);
-    ctx.fillStyle = accent;
-    ctx.fillRect(padL, H - 3, plotW * progress, 2);
+      ctx.fillStyle = "#eef2f6";
+      ctx.fillRect(padL, H - 3, plotW, 2);
+      ctx.fillStyle = accent;
+      ctx.fillRect(padL, H - 3, plotW * progress, 2);
 
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "10px ui-monospace, monospace";
-    ctx.textAlign = "right";
-    ctx.textBaseline = "bottom";
-    ctx.fillText(
-      `${(progress * 100).toFixed(1)}% · ${processed.toLocaleString("ru-RU")} из ${total.toLocaleString("ru-RU")}`,
-      padL + plotW,
-      H - 6,
-    );
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "10px ui-monospace, monospace";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(
+        `${(progress * 100).toFixed(1)}% · ${processed.toLocaleString("ru-RU")} из ${total.toLocaleString("ru-RU")}`,
+        padL + plotW,
+        H - 6,
+      );
 
-    // ---- Σ — сумма отрисованных / общее число обработанных ----
-    ctx.textAlign = "left";
-    const sumText = `Σ ${state.count.toLocaleString("ru-RU")} / ${total.toLocaleString("ru-RU")}`;
-    ctx.fillStyle = state.count === total ? "#16a34a" : "#dc2626";
-    ctx.fillText(sumText, padL, H - 6);
+      // ---- Σ — сумма отрисованных / общее число обработанных ----
+      ctx.textAlign = "left";
+      const sumText = `Σ ${state.count.toLocaleString("ru-RU")} / ${total.toLocaleString("ru-RU")}`;
+      ctx.fillStyle = state.count === total ? "#16a34a" : "#dc2626";
+      ctx.fillText(sumText, padL, H - 6);
+    }
 
     this.lastPlot = {
       padL,

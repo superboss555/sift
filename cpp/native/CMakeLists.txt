@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.20)
+project(sift_native LANGUAGES CXX)
+
+add_executable(sift-native main.cpp)
+target_compile_features(sift-native PRIVATE cxx_std_20)
+if(MSVC)
+  target_compile_options(sift-native PRIVATE /W4 /utf-8)
+else()
+  target_compile_options(sift-native PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+if(WIN32)
+    target_link_libraries(sift-native PRIVATE ole32 uuid)
+endif()
+
+enable_testing()
+add_executable(test-native-policy test-policy.cpp)
+target_compile_features(test-native-policy PRIVATE cxx_std_20)
+add_test(NAME native-policy COMMAND test-native-policy)

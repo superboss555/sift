@@ -15,8 +15,8 @@ export interface DiskCounters {
 export interface SystemSample {
   at: number;
   windowsAt: number | null;
-  cpu: { model: string | null; threads: number | null; load: number | null };
-  memory: { total: number; used: number };
+  cpu: { model: string | null; threads: number | null; availableThreads?: number; load: number | null };
+  memory: { total: number; used: number; installed?: number | null };
   gpu: { names: string[]; load: number | null };
   disks: { drives: DiskInfo[]; counters: DiskCounters[] | null };
 }

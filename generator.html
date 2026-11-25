@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" sizes="64x64" href="./src/assets/generator-icon.png" />
     <title>SIFT — Генератор тестовых данных</title>
     <style>
       html, body { margin: 0; padding: 0; }
@@ -258,7 +259,8 @@
 
         <div class="gen-field">
           <label for="rows">Количество строк</label>
-          <input id="rows" type="number" min="10" max="1000000" value="1000" />
+          <input id="rows" type="number" min="10" step="1" value="1000" aria-describedby="rows-limit" />
+          <small id="rows-limit"></small>
         </div>
 
         <div class="gen-field">
@@ -285,14 +287,18 @@
 
         <div class="gen-actions">
           <button id="btn-xlsx" class="gen-btn primary">Скачать XLSX</button>
-          <button id="btn-csv" class="gen-btn">Скачать CSV</button>
+          <button id="btn-csv" class="gen-btn">Сохранить CSV…</button>
           <button id="btn-save" class="gen-btn">Сохранить в проект</button>
           <label class="gen-checkbox">
             <input type="checkbox" id="autosave" />
-            <span>Автосохранение при генерации</span>
+            <span>Автосохранение XLSX при изменении параметров</span>
           </label>
         </div>
 
+        <p>Для больших наборов выберите CSV и папку на диске со свободным местом. CSV записывается порциями. XLSX поддерживает до 1 048 575 строк данных на листе.</p>
+        <progress id="export-progress" aria-label="Записано строк" hidden></progress>
+        <button id="cancel-export" type="button" class="gen-btn" hidden>Отменить</button>
+        <p id="export-status" role="status"></p>
         <div class="gen-stats" id="stats"></div>
         <div id="error" class="gen-error" style="display: none"></div>
       </section>

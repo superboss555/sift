@@ -8,7 +8,8 @@ export interface SavedSession {
     fileName: string;
     fileSize: number;
     fileType: string;
-    fileBlob: Blob;
+    fileBlob?: Blob;
+    nativeId?: string;
     hasHeaders: boolean;
     dropFirstRow: boolean;
     delimiter: string;
@@ -40,8 +41,6 @@ export async function saveSession(
     dropFirstRow: boolean,
     delimiter: string,
 ): Promise<void> {
-    const db = await openDB();
-
     const session: SavedSession = {
         key: SESSION_KEY,
         fileName: file.name,
@@ -54,6 +53,16 @@ export async function saveSession(
         savedAt: Date.now(),
     };
 
+    return writeSession(session);
+}
+
+export function saveNativeSession(nativeId: string, fileName: string, fileSize: number, hasHeaders: boolean, delimiter: string) {
+    return writeSession({ key: SESSION_KEY, nativeId, fileName, fileSize, hasHeaders, delimiter,
+        fileType: "text/csv", dropFirstRow: false, savedAt: Date.now() });
+}
+
+async function writeSession(session: SavedSession): Promise<void> {
+    const db = await openDB();
     return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, 'readwrite');
         tx.objectStore(STORE_NAME).put(session);
@@ -94,6 +103,7 @@ export async function clearSession(): Promise<void> {
  * Преобразует SavedSession обратно в File.
  */
 export function sessionToFile(session: SavedSession): File {
+    if (!session.fileBlob) throw new Error('Файл браузерной сессии отсутствует.');
     return new File([session.fileBlob], session.fileName, {
         type: session.fileType,
         lastModified: session.savedAt,

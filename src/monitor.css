@@ -84,3 +84,168 @@
   .system-connection { flex-basis: 100%; margin-left: 0; }
   .system-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
 }
+
+/* Keep the controls and telemetry on the same grid as the workspace cards. */
+.system-monitor { background: #f4f7fb; }
+.system-header { gap: 12px 20px; padding-block: 18px; }
+.system-header h1:focus { outline: none; }
+.system-connection #system-mode {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #eef3f8;
+}
+.system-connection #system-mode.is-live { background: #e7f5ef; }
+.system-connection { align-items: center; }
+.system-main { display: grid; gap: 20px; padding-top: 24px; padding-bottom: 32px; }
+.native-power-form { display: grid; gap: 14px; margin: 0; min-width: 0; }
+.system-power { padding: clamp(16px, 3vw, 24px); border-top: 3px solid #2563eb; }
+.system-power-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.system-power h2, .system-section-title { font-size: 18px; margin: 0; }
+.system-help { color: #475569; font-size: 13px; margin: 4px 0 0; }
+.system-power-grid, #native-simulation {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.native-power-form label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  color: #334155;
+  font-size: 13px;
+  font-weight: 600;
+}
+.native-power-form input, .native-power-form select,
+.system-power-grid output {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+  color: #152238;
+  background: #fff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.system-power-grid output {
+  background: #f1f5fa;
+  border-color: #dce4ef;
+  color: #334155;
+}
+.native-power-form[data-mode="auto"] .system-power-grid input,
+.native-power-form[data-mode="manual"] .system-power-grid output { display: none; }
+.native-power-form input:focus-visible, .native-power-form select:focus-visible,
+.native-power-lab summary:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+.system-mode-field { flex: 0 1 165px; }
+.system-setting { display: grid; gap: 6px; align-content: start; min-width: 0; }
+.system-setting-label { display: flex; align-items: center; }
+.system-setting-help { border: 0; padding: 0; background: #475569; }
+.system-setting-help:hover, .system-setting-help:focus-visible { background: #2563eb; }
+.system-setting-range { color: #475569; font-size: 12px; }
+.system-profile-field { max-width: 300px; margin-bottom: 10px; }
+.system-stress-field { margin-bottom: 10px; }
+.system-power-footer {
+  display: flex;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 16px;
+}
+.system-apply.toolbar-btn { background: #2563eb; border-color: #2563eb; color: #fff; }
+.system-apply.toolbar-btn:hover { background: #1d4ed8; border-color: #1d4ed8; }
+#native-power-status { margin: 0; font-size: 13px; color: #475569; }
+.system-cpu-protection { display: grid; gap: 3px; }
+.system-cpu-protection label { display: flex; align-items: center; gap: 8px; width: fit-content; font-weight: 650; }
+.system-cpu-protection input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: #2563eb; }
+.system-cpu-protection p { margin: 0; }
+.native-power-dialog {
+  position: fixed;
+  inset: 50dvh auto auto 50vw;
+  transform: translate(-50%, -50%);
+  margin: 0;
+  width: min(490px, calc(100% - 32px));
+  height: fit-content;
+  max-width: none;
+  max-height: calc(100% - 32px);
+  box-sizing: border-box;
+  padding: 24px;
+  border: 1px solid #cbd5e1;
+  border-radius: 14px;
+  color: #17253a;
+  box-shadow: 0 14px 45px #0f172a30;
+}
+.native-power-dialog::backdrop { background: #0f172a66; }
+.native-power-dialog h2 { margin: 0 0 10px; font-size: 20px; }
+.native-power-dialog p { margin: 0 0 16px; line-height: 1.55; }
+.native-power-dialog .system-actions { justify-content: flex-end; }
+.system-destructive.toolbar-btn { color: #fff; background: #b42332; border-color: #b42332; }
+.system-destructive.toolbar-btn:hover { background: #93202c; border-color: #93202c; }
+.system-kernel-reading {
+  margin: 16px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f4f7fb;
+  color: #334155;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.native-power-lab { padding: 0; }
+.native-power-lab summary {
+  padding: 13px 18px;
+  border-radius: 13px;
+  cursor: pointer;
+  font-weight: 700;
+}
+.native-power-lab summary .system-help { font-weight: 400; margin-left: 10px; }
+.native-power-lab[open] summary { border-bottom: 1px solid #dce4ef; border-radius: 13px 13px 0 0; }
+.native-power-lab fieldset {
+  min-width: 0;
+  margin: 14px 16px;
+  padding: 10px 12px 12px;
+  border: 1px solid #dce4ef;
+  border-radius: 9px;
+}
+.native-power-lab legend { padding: 0 4px; font-weight: 650; font-size: 13px; }
+.native-power-lab fieldset > label { max-width: 300px; margin: 0 0 10px; }
+.native-power-lab fieldset > p { margin: 8px 0 0; color: #475569; font-size: 13px; }
+#native-profile-power { margin-top: 14px; }
+#native-profile-power .system-power { margin-top: 12px; }
+.system-stress-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 180px));
+  align-items: start;
+  gap: 12px;
+  margin: 12px 0;
+}
+.system-stress-grid small { font-weight: 400; }
+.system-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+#native-stress-time { width: min(100%, 430px); margin-top: 12px; accent-color: #2563eb; }
+#native-stress-reading { font-variant-numeric: tabular-nums; }
+.system-resource-notes { padding: 4px 18px 16px; font-size: 14px; }
+.system-resource-notes dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 14px; }
+.system-resource-notes dt { font-weight: 650; }
+.system-resource-notes dd { margin: 0; color: #475569; }
+.system-section-title { padding-top: 2px; }
+.system-grid > .system-card { border-top: 2px solid var(--system-accent); }
+.system-card[data-resource="cpu"] { --system-accent: #2563eb; }
+.system-card[data-resource="memory"] { --system-accent: #0f766e; }
+.system-card[data-resource="gpu"] { --system-accent: #7c3aed; }
+.system-card[data-resource="disk"] { --system-accent: #9a4b12; }
+.system-grid output { color: var(--system-accent); }
+@media (max-width: 800px) {
+  .system-power-grid, #native-simulation { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 420px) {
+  .system-main { padding: 12px; }
+  .system-power-grid, #native-simulation { grid-template-columns: minmax(0, 1fr); }
+  .native-power-lab summary .system-help { display: block; margin-left: 0; }
+  .system-stress-grid, .system-resource-notes dl { grid-template-columns: minmax(0, 1fr); }
+}

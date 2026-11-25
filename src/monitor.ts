@@ -1,6 +1,7 @@
 import "./monitor.css";
 import { formatBytes } from "./lib/memory.js";
 import { diskActivity, memoryLoad, percent, watchSystem } from "./lib/system-monitor.js";
+import { updateCpuTest } from "./native-cpu-test.js";
 
 const WINDOW_MS = 60_000;
 const displayTime = new Intl.DateTimeFormat("ru-RU", {
@@ -151,6 +152,7 @@ watchSystem((sample) => {
     gpu: sample?.gpu.load ?? null,
     disk: diskLoad,
   };
+  updateCpuTest(readings.cpu, sample?.cpu.availableThreads ?? cpuThreads);
   lastDraw = sample?.at ?? Date.now();
   for (const chart of charts) {
     const value = readings[chart.key];

@@ -12,6 +12,7 @@ interface WindowsSample {
   gpuLoad: number | null;
   gpuNames: string[] | null;
   drives: DiskInfo[] | null;
+  installedMemory: number | null;
   disks: DiskCounters[] | null;
 }
 
@@ -22,8 +23,10 @@ $gpuLoad = $null
 $disks = $null
 $gpuNames = $null
 $drives = $null
+$installedMemory = $null
 
 if ($includeInventory) {
+  try { $installedMemory = (Get-CimInstance Win32_PhysicalMemory | Measure-Object Capacity -Sum).Sum } catch {}
   try { $gpuNames = @(Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }) } catch {}
   try {
     $drives = @(Get-CimInstance Win32_DiskDrive | ForEach-Object {
@@ -60,7 +63,7 @@ try {
   })
 } catch {}
 
-@{ gpuLoad = $gpuLoad; disks = $disks; gpuNames = $gpuNames; drives = $drives } | ConvertTo-Json -Depth 4 -Compress
+@{ gpuLoad = $gpuLoad; disks = $disks; gpuNames = $gpuNames; drives = $drives; installedMemory = $installedMemory } | ConvertTo-Json -Depth 4 -Compress
 `;
 
 function cpuClock(cores: ReturnType<typeof os.cpus>) {
@@ -100,7 +103,7 @@ function isLoopback(request: IncomingMessage) {
   return !origin || origin === `http://${host}` || origin === `https://${host}`;
 }
 
-export function systemMonitor(): Plugin {
+function createSystemSampler() {
   let previousCpu = cpuClock(os.cpus());
   let cpuAt = 0;
   let cpuLoad: number | null = null;
@@ -109,6 +112,7 @@ export function systemMonitor(): Plugin {
   let sampling = false;
   let gpuNames: string[] = [];
   let drives: DiskInfo[] = [];
+  let installedMemory: number | null = null;
   let windows: { at: number; value: WindowsSample } | undefined;
 
   function refreshWindows(now: number) {
@@ -121,6 +125,7 @@ export function systemMonitor(): Plugin {
       windows = { at: Date.now(), value };
       if (value.gpuNames) gpuNames = value.gpuNames;
       if (value.drives) drives = value.drives;
+      if (value.installedMemory && Number.isFinite(value.installedMemory)) installedMemory = value.installedMemory;
       if (value.gpuNames && value.drives) nextInventory = now + 60_000;
     }).finally(() => { sampling = false; });
   }
@@ -142,13 +147,20 @@ export function systemMonitor(): Plugin {
     return {
       at: now,
       windowsAt: recent?.at ?? null,
-      cpu: { model: cores[0]?.model.trim() || null, threads: cores.length || null, load: cpuLoad },
-      memory: { total, used: Math.max(0, total - os.freemem()) },
+      cpu: { model: cores[0]?.model.trim() || null, threads: cores.length || null,
+        availableThreads: os.availableParallelism(), load: cpuLoad },
+      memory: { total, used: Math.max(0, total - os.freemem()), installed: installedMemory },
       gpu: { names: gpuNames, load: recent?.value.gpuLoad ?? null },
       disks: { drives, counters: recent?.value.disks ?? null },
     };
   }
 
+  return snapshot;
+}
+
+export const readSystemSnapshot = createSystemSampler();
+
+export function systemMonitor(): Plugin {
   function serve(request: IncomingMessage, response: ServerResponse) {
     response.setHeader("Cache-Control", "no-store");
     if (!isLoopback(request)) {
@@ -161,7 +173,7 @@ export function systemMonitor(): Plugin {
       return;
     }
     response.setHeader("Content-Type", "application/json; charset=utf-8");
-    response.end(JSON.stringify(snapshot()));
+    response.end(JSON.stringify(readSystemSnapshot()));
   }
 
   return {

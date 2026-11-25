@@ -157,7 +157,7 @@ export class BusinessChartRenderer {
   private hover?: (x: number, y: number) => string;
   private summary = "";
 
-  constructor(root: HTMLElement, mode: BusinessMode) {
+  constructor(root: HTMLElement, mode: BusinessMode, details: HTMLElement = root) {
     this.info.className = "business-chart-info";
     this.legend.className = "business-chart-legend";
     this.legend.setAttribute("aria-label", "Легенда диаграммы");
@@ -166,10 +166,12 @@ export class BusinessChartRenderer {
     if (mode === "ranking") {
       this.ranking.className = "business-ranking";
       this.rankAxes.className = "business-ranking-axes";
-      root.append(this.rankAxes, this.ranking, this.info);
+      root.append(this.rankAxes, this.ranking);
+      details.append(this.info);
     } else {
       this.canvas.setAttribute("role", "img");
-      root.append(this.canvas, this.info);
+      root.append(this.canvas);
+      details.append(this.info);
       this.canvas.addEventListener("pointermove", (e) => {
         const rect = this.canvas.getBoundingClientRect();
         this.info.textContent = this.hover?.(e.clientX - rect.left, e.clientY - rect.top) || this.summary;

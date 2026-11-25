@@ -362,7 +362,7 @@ export function orderOrdinalValues(values: string[]): string[] | null {
   return null;
 }
 
-function inferColumnTypes(
+export function inferColumnTypes(
   headers: string[],
   rows: (string | number | null | Date)[][],
 ): ColumnType[] {

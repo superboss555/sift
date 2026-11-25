@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "native:build": "cmake -S cpp/native -B node_modules/.cache/sift-native -G \"Visual Studio 17 2022\" -A x64 && cmake --build node_modules/.cache/sift-native --config Release",
+    "native:test": "ctest --test-dir node_modules/.cache/sift-native -C Release --output-on-failure && node cpp/native/test.mjs node_modules/.cache/sift-native/Release/sift-native.exe",
     "build": "vite build",
     "preview": "vite preview",
     "wasm": "em++ cpp/sift_core.cpp -O2 -o src/wasm/sift_core.js -lembind -s MODULARIZE=1 -s EXPORT_ES6=1 -s ENVIRONMENT=web -s ALLOW_MEMORY_GROWTH=1 -s EXPORTED_RUNTIME_METHODS=HEAPF64,HEAP32"

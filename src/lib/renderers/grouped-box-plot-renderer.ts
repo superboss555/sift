@@ -15,6 +15,7 @@ export interface GroupedBoxPlotDrawOptions {
   placeholder?: string;
   showGrid?: boolean;
   showAxisLabels?: boolean;
+  showProgress?: boolean;
   precision?: number;
   /** Прогресс: сколько значений обработано суммарно. */
   processed?: number;
@@ -554,29 +555,31 @@ export class GroupedBoxPlotRenderer {
       totalAll = 0;
       for (const st of states) totalAll += st?.total ?? 0;
     }
-    const processed = opts.processed ?? 0;
-    const progress = totalAll > 0 ? processed / totalAll : 0;
+    if (opts.showProgress !== false) {
+      const processed = opts.processed ?? 0;
+      const progress = totalAll > 0 ? processed / totalAll : 0;
 
-    ctx.fillStyle = "#eef2f6";
-    ctx.fillRect(padL, H - 3, plotW, 2);
-    ctx.fillStyle = this.PALETTE[0];
-    ctx.fillRect(padL, H - 3, plotW * progress, 2);
+      ctx.fillStyle = "#eef2f6";
+      ctx.fillRect(padL, H - 3, plotW, 2);
+      ctx.fillStyle = this.PALETTE[0];
+      ctx.fillRect(padL, H - 3, plotW * progress, 2);
 
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "10px ui-monospace, monospace";
-    ctx.textAlign = "right";
-    ctx.textBaseline = "bottom";
-    ctx.fillText(
-      `${(progress * 100).toFixed(1)}% · ${processed.toLocaleString("ru-RU")} из ${totalAll.toLocaleString("ru-RU")}`,
-      padL + plotW,
-      H - 6,
-    );
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "10px ui-monospace, monospace";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(
+        `${(progress * 100).toFixed(1)}% · ${processed.toLocaleString("ru-RU")} из ${totalAll.toLocaleString("ru-RU")}`,
+        padL + plotW,
+        H - 6,
+      );
 
-    // ---- Σ — отрисованные значения / всего обработанных ----
-    ctx.textAlign = "left";
-    const sumText = `Σ ${globalCount.toLocaleString("ru-RU")} / ${totalAll.toLocaleString("ru-RU")}`;
-    ctx.fillStyle = globalCount === totalAll ? "#16a34a" : "#dc2626";
-    ctx.fillText(sumText, padL, H - 6);
+      // ---- Σ — отрисованные значения / всего обработанных ----
+      ctx.textAlign = "left";
+      const sumText = `Σ ${globalCount.toLocaleString("ru-RU")} / ${totalAll.toLocaleString("ru-RU")}`;
+      ctx.fillStyle = globalCount === totalAll ? "#16a34a" : "#dc2626";
+      ctx.fillText(sumText, padL, H - 6);
+    }
 
     this.lastPlot = {
       padL,

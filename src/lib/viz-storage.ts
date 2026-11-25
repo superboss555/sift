@@ -11,6 +11,7 @@ const DB_NAME = "sift-viz-state";
 const DB_VERSION = 1;
 const STORE_NAME = "state";
 const KEY = "latest";
+const JOURNAL_KEY = "sift-viz-latest";
 
 export interface SerializedDataSlot {
   columnIndex: number;
@@ -56,6 +57,8 @@ export interface SerializedVizCard {
 
 export interface VizState {
   fileName: string;
+  workspaceId?: string;
+  workspaceOpen?: boolean;
   savedAt: number;
   cards: SerializedVizCard[];
   activeCardId: string | null;
@@ -76,7 +79,13 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
+export function rememberVizState(state: VizState) {
+  try { localStorage.setItem(JOURNAL_KEY, JSON.stringify(state)); }
+  catch { /* IndexedDB still stores the layout. */ }
+}
+
 export async function saveVizState(state: VizState): Promise<void> {
+  rememberVizState(state);
   const db = await openDb();
   try {
     await new Promise<void>((resolve, reject) => {
@@ -91,12 +100,20 @@ export async function saveVizState(state: VizState): Promise<void> {
 }
 
 export async function loadVizState(): Promise<VizState | null> {
+  let journal: VizState | null = null;
+  try {
+    const saved = JSON.parse(localStorage.getItem(JOURNAL_KEY) ?? "null");
+    if (saved && Array.isArray(saved.cards) && Number.isFinite(saved.savedAt)) journal = saved;
+  } catch { /* Fall back to IndexedDB. */ }
   const db = await openDb();
   try {
     return await new Promise<VizState | null>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, "readonly");
       const req = tx.objectStore(STORE_NAME).get(KEY);
-      req.onsuccess = () => resolve((req.result as VizState) ?? null);
+      req.onsuccess = () => {
+        const saved = req.result as VizState | undefined;
+        resolve(journal && (!saved || journal.savedAt >= saved.savedAt) ? journal : saved ?? null);
+      };
       req.onerror = () => reject(req.error);
     });
   } finally {
@@ -105,6 +122,8 @@ export async function loadVizState(): Promise<VizState | null> {
 }
 
 export async function clearVizState(): Promise<void> {
+  try { localStorage.removeItem(JOURNAL_KEY); }
+  catch { /* IndexedDB remains available. */ }
   const db = await openDb();
   try {
     await new Promise<void>((resolve, reject) => {
