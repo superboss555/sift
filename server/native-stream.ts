@@ -8,11 +8,19 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
+import { setTimeout as wait } from "node:timers/promises";
 import type { Plugin } from "vite";
 import { cpuProtectionMs, estimateRowBytes, minBudgetMiB, powerProfile, powerTargets, rowsPerPortion,
   type PowerFallback, type PowerSettings } from "./native-power.js";
 import { readSystemSnapshot } from "./system-monitor.js";
 import { BROWSER_CSV_MAX_BYTES, LARGE_CSV_BROWSER_MESSAGE, MAX_NATIVE_SCANS } from "../src/lib/csv-limits.js";
+import { memoryLoad } from "../src/lib/system-monitor.js";
+import type { MergeProgress } from "../src/lib/merge-plan.js";
+import { headerKey } from "../src/lib/prepare-data.js";
+import { checkMergeFile } from "./merge-input.js";
+import { validateMergePlan } from "./merge-plan.js";
+import { deliverMergedRows, describeMerge, exportMergedRows, loadMerge, mergePreview, saveMerge, type SavedMerge } from "./merge-workspace.js";
+import { previewWorkbook, profileWorkbook } from "./workbook-preview.js";
 
 const execute = promisify(execFile);
 const allowedHosts = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/;
@@ -29,6 +37,15 @@ interface Scan {
   card?: string;
   control?: string;
   settingsCommand?: string;
+  batch?: MergeBatch;
+}
+interface MergeBatch {
+  id: string;
+  scans: Set<Scan>;
+  controller: AbortController;
+  started: boolean;
+  progress?: MergeProgress;
+  timer?: ReturnType<typeof setTimeout>;
 }
 interface Workspace {
   id: string;
@@ -56,6 +73,9 @@ interface Session extends Workspace {
   workerQuota?: number;
   overloadSince?: number;
   fallback?: PowerFallback;
+  merge?: SavedMerge;
+  batches?: Set<MergeBatch>;
+  mergeLimit?: { budget: number; rate: number; pauseMs: number; waiting: boolean; part: number; cpu: number; ram: number };
 }
 function json(res: ServerResponse, code: number, value: object) {
   res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
@@ -78,14 +98,19 @@ async function fileVersion(path: string) {
   return fileFingerprint(await stat(path));
 }
 
-async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readBody(req: IncomingMessage, limit = 4096): Promise<Record<string, unknown>> {
   if (req.headers["content-type"] !== "application/json") throw new InputError("Ожидается JSON.");
   const size = Number(req.headers["content-length"]);
-  if (!Number.isInteger(size) || size < 2 || size > 4096) throw new InputError("Некорректный размер запроса.");
-  let text = "";
-  for await (const chunk of req) text += chunk.toString();
+  if (!Number.isInteger(size) || size < 2 || size > limit) throw new InputError("Некорректный размер запроса.");
+  const chunks: Buffer[] = [];
+  let received = 0;
+  for await (const chunk of req) {
+    received += chunk.length;
+    if (received > limit) throw new InputError("Некорректный размер запроса.");
+    chunks.push(chunk);
+  }
   let value: unknown;
-  try { value = JSON.parse(text); } catch { throw new InputError("Некорректный JSON."); }
+  try { value = JSON.parse(Buffer.concat(chunks, received).toString("utf8")); } catch { throw new InputError("Некорректный JSON."); }
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new InputError("Некорректные параметры.");
   return value as Record<string, unknown>;
 }
@@ -122,6 +147,11 @@ function errorMessage(error: unknown) {
     return "Ядро не собрано. В папке SIFT выполните npm run native:build.";
   }
   return "Не удалось выполнить операцию ядра.";
+}
+
+function mergeError(error: unknown) {
+  const message = error instanceof Error ? error.message : "";
+  return /^[А-ЯЁ«]/u.test(message) ? message : errorMessage(error);
 }
 
 function powerSettings(data: Record<string, unknown>): PowerSettings {
@@ -187,6 +217,19 @@ function redistribute(session: Session) {
   const rateTotal = session.fallback?.rate ?? (automatic ? 0 : resources.rate);
   const diskDelay = Math.round(Math.max(0, (profile.disk?.active ?? 0) / limits.target - 1) * 1000);
   const cpuTenths = sample.cpu.load === null ? -1 : Math.round(sample.cpu.load * 10);
+  if (session.merge) {
+    const ram = Math.max(memoryLoad(sample) ?? 0, resources.cores ? resources.ram : 0);
+    session.mergeLimit = {
+      budget: Math.floor(budgetTotal * 1024),
+      rate: rateTotal,
+      pauseMs: Math.max(diskDelay, Math.round(Math.max(0, cpu - limits.target) * 4), Math.ceil(scans.length / workersTotal) - 1),
+      waiting: budgetTotal <= 0 || ram >= 97,
+      part: requestedPart,
+      cpu, ram,
+    };
+    for (const res of session.clients.keys()) sendPowerFallback(session, res);
+    return;
+  }
   const requestedWorkers = automatic ? limits.workers : Math.min(resources.workers, limits.workers);
   const command = [resources.mode, requestedWorkers, permittedMiB, requestedPart, automatic ? 0 : rateTotal,
     resources.cores, resources.memory, resources.cpu, resources.ram].join(" ");
@@ -235,7 +278,8 @@ export const nativeWorkspaceDir = "node_modules/.cache/sift-native/workspace";
 export const isNativeWorkspacePath = (root: string, path: string) => {
   const workspace = resolve(root, nativeWorkspaceDir).toLowerCase();
   const target = resolve(path).toLowerCase();
-  return target === workspace || target.startsWith(workspace + sep);
+  return target === workspace || target.startsWith(workspace + sep) ||
+    target.split(sep).some(part => /^sift-(merge|xlsx)-[a-z0-9]{6}$/i.test(part));
 };
 
 export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDir): Plugin {
@@ -247,9 +291,13 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
         process.platform === "win32" ? "sift-native.exe" : "sift-native");
       const workspaceDir = resolve(server.config.root, storageDir);
       const workspaceFile = join(workspaceDir, "current.json");
+      const mergeFile = join(workspaceDir, "merge.json");
+      const defaultMergeDirectory = join(workspaceDir, "merge-work");
       let selected: Session | undefined;
       let chooserOpen = false;
       const importFiles = new Map<string, ImportFile>();
+      const workDirectories = new Map<string, string>();
+      const pendingPreviews = new Map<string, { controller: AbortController; progress?: MergeProgress; saved?: SavedMerge }>();
 
       async function projectPath(path: unknown) {
         if (typeof path !== "string" || isAbsolute(path)) throw new InputError("Ожидается путь в проекте.");
@@ -294,8 +342,100 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
         return file;
       }
 
+      async function activateMerge(saved: SavedMerge) {
+        for (const file of saved.files) await checkMergeFile(file);
+        const view = describeMerge(saved);
+        closeSession();
+        if (saved.plan.directory) workDirectories.set(saved.plan.directory, saved.directory);
+        for (const file of saved.files) {
+          const info = await stat(file.path);
+          importFiles.set(file.id, { ...file, fileKey: importFileKey(file.path, info) });
+        }
+        selected = {
+          id: saved.id, path: saved.files[0].path, delimiter: ",", header: "0", fingerprint: saved.id,
+          merge: saved, batches: new Set(), csv: true, width: saved.plan.columns.length,
+          rowBytes: estimateRowBytes(view.rows), scans: new Map(), clients: new Map(), paused: false,
+        };
+        return view;
+      }
+
+      function batchProgress(scan: Scan, progress: MergeProgress) {
+        const done = progress.stage === "charts" && scan.done;
+        return {
+          type: "snapshot", bytes: progress.bytes, fileBytes: done ? progress.bytes : 0,
+          rows: 0, invalidWidth: 0, rowsPerSecond: 0, done, mergeProgress: progress, steering: mergeSteering(scan),
+        };
+      }
+
+      function mergeSteering(scan: Scan) {
+        const session = scan.session;
+        const limit = session.mergeLimit;
+        const settings = session.resources;
+        if (!limit || !settings) return;
+        const cards = [...session.scans.values()].filter(item => !item.done).length;
+        const budgetMiB = Math.floor(limit.budget / Math.max(1, cards) / (1024 ** 2));
+        return { mode: settings.mode, workers: 1, budgetMiB, bufferMiB: budgetMiB,
+          reason: session.paused ? "paused" : limit.waiting ? "memory" : "merge",
+          partRows: limit.part, batchRows: 0, parts: 0, rateLimit: limit.rate,
+          simulated: Boolean(settings.cores), cpu: limit.cpu < 0 ? null : limit.cpu, ram: Math.round(limit.ram),
+        };
+      }
+
+      async function runBatch(session: Session, batch: MergeBatch) {
+        batch.started = true;
+        const outputs = new Set([...batch.scans].flatMap(scan => scan.child.stdin ? [scan.child.stdin] : []));
+        const signal = batch.controller.signal;
+        const saved = session.merge!;
+        const begin = performance.now();
+        let lastRows = 0, lastAt = begin, lastPublished = 0;
+        const control = async (progress: MergeProgress) => {
+          const changed = batch.progress?.stage !== progress.stage;
+          batch.progress = { ...progress, batch: batch.id, charts: batch.scans.size };
+          if (progress.stage !== "charts" && (changed || performance.now() - lastPublished >= 200)) {
+            lastPublished = performance.now();
+            for (const scan of batch.scans) if (!scan.done) publish(scan, batchProgress(scan, batch.progress), false);
+          }
+          while (session.paused || session.mergeLimit?.waiting) await wait(100, undefined, { signal });
+          const limit = session.mergeLimit;
+          const now = performance.now();
+          const done = Math.max(progress.rows, progress.inputRows ?? 0);
+          const rows = done - lastRows;
+          lastRows = done;
+          const rate = limit?.rate ? limit.rate / Math.max(1, session.batches!.size) : 0;
+          const delay = Math.max(limit?.pauseMs ?? 0, rate ? rows * 1000 / rate - (now - lastAt) : 0);
+          if (delay > 0) await wait(delay, undefined, { signal });
+          lastAt = performance.now();
+        };
+        try {
+          const sampling = session.mergeLimit?.budget ?? 16 * 1024 ** 2;
+          await deliverMergedRows(saved, {
+            directory: saved.directory, executable, signal, control, portionRows: () => session.mergeLimit?.part ?? 2048,
+            memoryBytes: Math.max(16 * 1024 ** 2, Math.floor(sampling / Math.max(1, session.batches!.size))),
+          }, outputs);
+        } catch (error) {
+          if (signal.aborted) return;
+          for (const scan of batch.scans) {
+            if (!scan.done) publish(scan, { type: "error", message: mergeError(error) }, true);
+            scan.child.kill();
+          }
+        } finally {
+          session.batches!.delete(batch);
+        }
+      }
+
+      function removeFromBatch(scan: Scan) {
+        const batch = scan.batch;
+        if (!batch) return;
+        batch.scans.delete(scan);
+        if (!batch.scans.size) {
+          clearTimeout(batch.timer);
+          batch.controller.abort();
+          scan.session.batches?.delete(batch);
+        }
+      }
+
       function launch(session: Session, id: string, args: string[], card?: string, restart = false) {
-        const checkpointPath = card ? join(workspaceDir, card + ".state") : undefined;
+        const checkpointPath = card && !session.merge ? join(workspaceDir, card + ".state") : undefined;
         if (restart && checkpointPath) {
           try {
             unlinkSync(checkpointPath);
@@ -309,12 +449,25 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
           "--checkpoint", checkpointPath,
           createHash("sha256").update(JSON.stringify([session.id, session.fingerprint, session.delimiter, session.header, args])).digest("hex"),
         ] : [];
-        const child = spawn(executable, ["scan", session.path, session.delimiter, session.header, ...args, "controlled", ...checkpoint],
+        const command = session.merge ? ["scan-rows", String(session.width), ",", "0", ...args] :
+          ["scan", session.path, session.delimiter, session.header, ...args, "controlled", ...checkpoint];
+        const child = spawn(executable, command,
           { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
         const scan: Scan = {
           id, child, session, card, latest: JSON.stringify({ type: "starting", scan: id }), done: false, closed: false,
         };
         session.scans.set(id, scan);
+        if (session.batches) {
+          let batch = [...session.batches].find(item => !item.started);
+          if (!batch) {
+            batch = { id: randomUUID(), scans: new Set(), controller: new AbortController(), started: false };
+            const current = batch;
+            batch.timer = setTimeout(() => void runBatch(session, current), 140);
+            session.batches.add(batch);
+          }
+          scan.batch = batch;
+          batch.scans.add(scan);
+        }
         let stderr = "";
         child.stderr!.setEncoding("utf8").on("data", (part: string) => {
           if (stderr.length < 8192) stderr += part.slice(0, 8192 - stderr.length);
@@ -325,6 +478,13 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
           if (scan.done) return;
           try {
             const data = JSON.parse(line);
+            if (scan.batch?.progress) {
+              const progress = scan.batch.progress;
+              data.bytes = progress.bytes;
+              data.fileBytes = data.done ? progress.bytes : 0;
+              data.mergeProgress = progress;
+              data.steering = mergeSteering(scan);
+            }
             publish(scan, data, data.done === true);
           } catch {
             publish(scan, { type: "error", message: "Ядро вернуло повреждённый результат." }, true);
@@ -337,12 +497,17 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
         child.on("close", () => {
           scan.closed = true;
           if (!scan.done) publish(scan, { type: "error", message: errorMessage({ stderr }) }, true);
+          removeFromBatch(scan);
         });
         return scan.id;
       }
 
       function closeSession() {
         clearTimeout(selected?.idleTimer);
+        for (const batch of selected?.batches ?? []) {
+          clearTimeout(batch.timer);
+          batch.controller.abort();
+        }
         for (const client of selected?.clients.keys() ?? []) client.end();
         for (const scan of selected?.scans.values() ?? []) if (!scan.closed) scan.child.kill();
       }
@@ -350,6 +515,7 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
       steering.unref();
       const shutdown = () => {
         clearInterval(steering);
+        for (const preview of pendingPreviews.values()) preview.controller.abort();
         closeSession();
       };
       server.httpServer?.once("close", shutdown);
@@ -423,10 +589,149 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
             return json(res, 200, { ...JSON.parse(inspected.stdout), id: file.id, name: basename(file.path), fileKey: file.fileKey });
           }
 
+          if (req.method === "POST" && url.pathname === "/merge-directory") {
+            const data = await readBody(req);
+            if (data.default === true) return json(res, 200, { name: "Служебная папка SIFT" });
+            if (process.platform !== "win32") throw new InputError("Выбор папки доступен в системном диалоге Windows.");
+            if (chooserOpen) return json(res, 409, { message: "Сначала закройте окно выбора файлов." });
+            chooserOpen = true;
+            const controller = new AbortController();
+            res.once("close", () => { if (!res.writableEnded) controller.abort(); });
+            try {
+              const answer = await execute(executable, ["pick-folder"], {
+                windowsHide: true, maxBuffer: 128 * 1024, timeout: 300_000, signal: controller.signal,
+              });
+              const path = JSON.parse(answer.stdout).path;
+              if (!path) return json(res, 200, { cancelled: true });
+              const directory = await realpath(path);
+              if (!(await stat(directory)).isDirectory()) throw new InputError("Выберите папку.");
+              const id = randomUUID();
+              workDirectories.set(id, directory);
+              return json(res, 200, { id, name: directory });
+            } finally {
+              chooserOpen = false;
+            }
+          }
+          if (req.method === "POST" && url.pathname === "/import-workbook") {
+            const data = await readBody(req);
+            const file = await checkedImport(data.id);
+            if (extname(file.path).toLowerCase() !== ".xlsx") throw new InputError("Для потокового просмотра выберите XLSX.");
+            const controller = new AbortController();
+            res.once("close", () => { if (!res.writableEnded) controller.abort(); });
+            if (data.mode === "profile") return json(res, 200, await profileWorkbook(file.path, controller.signal));
+            const directory = typeof data.directory === "string" ? workDirectories.get(data.directory) : defaultMergeDirectory;
+            if (!directory) throw new InputError("Рабочая папка недоступна. Выберите её заново.");
+            let explicit;
+            if (data.mode === "range") {
+              if (typeof data.sheet !== "string" || typeof data.range !== "string" ||
+                  data.sheet.length > 255 || data.range.length > 32 ||
+                  (data.headers !== undefined && typeof data.headers !== "boolean") ||
+                  (data.drop !== undefined && typeof data.drop !== "boolean")) throw new InputError("Укажите лист и диапазон.");
+              explicit = { sheet: data.sheet, range: data.range, options: {
+                hasHeaders: data.headers as boolean | undefined, dropFirstRow: data.drop === true,
+              } };
+            } else if (data.mode !== "initial" && data.mode !== "full") throw new InputError("Некорректный режим просмотра XLSX.");
+            const preview = await previewWorkbook(file.path, directory, controller.signal, data.mode === "full", explicit);
+            await checkedImport(file.id);
+            return json(res, 200, preview);
+          }
+          if (req.method === "POST" && url.pathname === "/merge-preview") {
+            const data = await readBody(req, 4 * 1024 ** 2);
+            if (typeof data.id !== "string" || !scanId.test(data.id)) throw new InputError("Некорректный запрос предпросмотра.");
+            const id = data.id;
+            if (pendingPreviews.has(id)) throw new InputError("Предпросмотр уже запущен.");
+            let plan;
+            try { plan = validateMergePlan(data.plan); }
+            catch (error) { throw new InputError((error as Error).message); }
+            const files = new Map<string, ImportFile>();
+            for (const source of plan.sources) if (!files.has(source.file)) files.set(source.file, await checkedImport(source.file));
+            const directory = plan.directory ? workDirectories.get(plan.directory) : defaultMergeDirectory;
+            if (!directory) throw new InputError("Рабочая папка недоступна. Выберите её заново.");
+            if (pendingPreviews.size >= 8) {
+              for (const [key, entry] of pendingPreviews) if (entry.saved) pendingPreviews.delete(key);
+            }
+            if (pendingPreviews.size >= 8) throw new InputError("Слишком много активных предпросмотров.");
+            const controller = new AbortController();
+            const job: { controller: AbortController; progress?: MergeProgress; saved?: SavedMerge } = { controller };
+            pendingPreviews.set(id, job);
+            res.once("close", () => { if (!res.writableEnded) controller.abort(); });
+            try {
+              const preview = await mergePreview(plan, files, {
+                directory, executable, signal: controller.signal, memoryBytes: 32 * 1024 ** 2,
+                control: progress => { job.progress = progress; },
+              });
+              for (const file of files.values()) await checkMergeFile(file);
+              job.saved = { id, name: "Итоговая таблица", plan, files: [...files.values()], directory, preview };
+              return json(res, 200, preview);
+            } finally {
+              if (!job.saved) pendingPreviews.delete(id);
+            }
+          }
+          if (req.method === "GET" && url.pathname === "/merge-progress") {
+            const job = pendingPreviews.get(url.searchParams.get("id") ?? "");
+            return json(res, 200, job?.progress ?? { stage: "reading", bytes: 0, rows: 0, workBytes: 0 });
+          }
+          if (req.method === "POST" && (url.pathname === "/merge-activate" || url.pathname === "/merge-restore")) {
+            const data = await readBody(req);
+            const restoring = url.pathname === "/merge-restore";
+            if (typeof data.id !== "string" || !scanId.test(data.id)) throw new InputError("Некорректный идентификатор объединения.");
+            if (!restoring && selected?.merge?.id === data.id) return json(res, 200, describeMerge(selected.merge));
+            const saved = restoring ? await loadMerge(mergeFile, data.id) : pendingPreviews.get(data.id)?.saved;
+            if (!saved) throw new InputError("Сначала соберите предпросмотр итоговой таблицы.");
+            if (!saved.preview.rows.length) throw new InputError("В итоговой таблице нет строк для диаграмм.");
+            for (const file of saved.files) await checkMergeFile(file);
+            if (!restoring) {
+              await mkdir(workspaceDir, { recursive: true });
+              await saveMerge(mergeFile, saved);
+              for (const entry of pendingPreviews.values()) if (!entry.saved) entry.controller.abort();
+              pendingPreviews.clear();
+            }
+            return json(res, 200, await activateMerge(saved));
+          }
+          if (req.method === "POST" && url.pathname === "/merge-labels") {
+            const data = await readBody(req, 1024 ** 2);
+            const id = typeof data.id === "string" ? data.id : "";
+            const active = selected?.merge?.id === id ? selected.merge : undefined;
+            const saved = active ?? pendingPreviews.get(id)?.saved;
+            const names = data.names;
+            if (!saved || !Array.isArray(names) || names.length !== saved.plan.columns.length ||
+                !names.every(name => typeof name === "string" && name.trim().length > 0 && name.length <= 32767) ||
+                new Set(names.map(headerKey)).size !== names.length) throw new InputError("Проверьте итоговые названия полей.");
+            const columns = saved.plan.columns.map((column, i) => ({ ...column, name: names[i].trim() }));
+            if (active) await saveMerge(mergeFile, { ...saved, plan: { ...saved.plan, columns } });
+            saved.plan.columns = columns;
+            return json(res, 200, { ok: true });
+          }
+          if (req.method === "GET" && url.pathname === "/merge-export") {
+            const id = url.searchParams.get("id") ?? "";
+            const saved = pendingPreviews.get(id)?.saved ?? (selected?.merge?.id === id ? selected.merge : undefined);
+            if (!saved) throw new InputError("Сначала соберите предпросмотр итоговой таблицы.");
+            for (const file of saved.files) await checkMergeFile(file);
+            const controller = new AbortController();
+            res.once("close", () => { if (!res.writableEnded) controller.abort(); });
+            res.setHeader("Content-Type", "text/csv; charset=utf-8");
+            res.setHeader("Content-Disposition", 'attachment; filename="sift-merge.csv"');
+            res.setHeader("Cache-Control", "no-store");
+            try {
+              await exportMergedRows(saved, { executable, directory: saved.directory, memoryBytes: 32 * 1024 ** 2,
+                signal: controller.signal }, res);
+            } catch (error) {
+              if (!res.headersSent) {
+                res.removeHeader("Content-Disposition");
+                throw error;
+              }
+              res.destroy(error as Error);
+            }
+            return;
+          }
+
           if (req.method === "GET" && url.pathname === "/import-read") {
             const file = await checkedImport(url.searchParams.get("id"));
             if (extname(file.path).toLowerCase() === ".csv" && file.fileBytes > BROWSER_CSV_MAX_BYTES) {
               return json(res, 413, { message: LARGE_CSV_BROWSER_MESSAGE });
+            }
+            if (extname(file.path).toLowerCase() === ".xlsx" && file.fileBytes > 64 * 1024 ** 2) {
+              return json(res, 413, { message: "Большой XLSX доступен через просмотр листов и диапазонов." });
             }
             res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": file.fileBytes, "Cache-Control": "no-store" });
             await pipeline(createReadStream(file.path), res);
@@ -435,7 +740,7 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
 
           if (req.method === "GET" && url.pathname === "/file") {
             const session = selected;
-            if (!session || session.id !== url.searchParams.get("id")) {
+            if (!session || session.merge || session.id !== url.searchParams.get("id")) {
               return json(res, 404, { message: "Файл не выбран." });
             }
             const info = await stat(session.path);
@@ -621,8 +926,11 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
                 (period !== "day" && period !== "week" && period !== "month")) {
               throw new InputError("Проверьте настройки диаграмм.");
             }
-            const fingerprint = await fileVersion(session.path).catch(() => "");
-            if (fingerprint !== session.fingerprint) throw new InputError("CSV изменился или перемещён. Выберите файл заново.");
+            if (session.merge) {
+              for (const file of session.merge.files) await checkMergeFile(file);
+            } else if (await fileVersion(session.path).catch(() => "") !== session.fingerprint) {
+              throw new InputError("CSV изменился или перемещён. Выберите файл заново.");
+            }
             if (selected !== session || chooserOpen || session.scans.has(data.scan)) {
               return json(res, 409, { message: "Файл сменился или расчёт уже запущен." });
             }
@@ -653,7 +961,8 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
         } catch (error) {
           if (res.headersSent || res.destroyed) return;
           const input = error instanceof InputError;
-          return json(res, input ? 400 : 500, { message: input ? error.message : errorMessage(error) });
+          const merge = url.pathname.startsWith("/merge-") || url.pathname === "/import-workbook";
+          return json(res, input ? 400 : 500, { message: input ? error.message : merge ? mergeError(error) : errorMessage(error) });
         }
       });
     },

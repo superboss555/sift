@@ -19,6 +19,7 @@ export interface SavedSession {
     fileType: string;
     fileBlob?: Blob;
     nativeId?: string;
+    mergeId?: string;
     preparedKey?: string;
     preparedData?: ParsedData;
     preparedFile?: PreparedFileIdentity;
@@ -79,6 +80,12 @@ export function saveNativeSession(nativeId: string, fileName: string, fileSize: 
 export function savePreparedSession(data: ParsedData, preparedKey: string, preparedFile?: PreparedFileIdentity) {
     const { fileName, hasHeaders, dropFirstRow, delimiter } = data;
     return writeSession({ key: SESSION_KEY, preparedData: data, preparedKey, preparedFile, fileName,
+        fileSize: 0, fileType: "", hasHeaders, dropFirstRow, delimiter, savedAt: Date.now() });
+}
+
+export function saveMergedSession(mergeId: string, data: ParsedData, preparedKey: string) {
+    const { fileName, hasHeaders, dropFirstRow, delimiter } = data;
+    return writeSession({ key: SESSION_KEY, mergeId, preparedData: data, preparedKey, fileName,
         fileSize: 0, fileType: "", hasHeaders, dropFirstRow, delimiter, savedAt: Date.now() });
 }
 

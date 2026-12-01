@@ -1,11 +1,14 @@
 import "./native-stream.css";
 import { formatBytes } from "./lib/memory.js";
 import type { PowerFallback } from "../server/native-power.js";
+import type { MergePlan, MergePreview, MergeProgress } from "./lib/merge-plan.js";
+import type { ParsedData } from "./lib/loader.js";
 
 export interface NativePreview extends NativeImportFile {
   headers: string[];
   rows: string[][];
   delimiter: string;
+  merged?: boolean;
 }
 type Selection = NativePreview | { id: string; name: string; workbook: true } | { cancelled: true };
 export interface ExtraChart {
@@ -33,6 +36,7 @@ export interface NativeSnapshot {
   peakWorkingSet?: number;
   elapsedMs?: number;
   checkpointFailed?: boolean;
+  mergeProgress?: MergeProgress;
   steering?: { mode: "auto" | "manual"; workers: number; budgetMiB: number; bufferMiB?: number; reason: string;
     partRows: number; batchRows: number; parts: number; rateLimit: number;
     simulated: boolean; cpu: number | null; ram: number | null };
@@ -77,9 +81,9 @@ export const nativeAvailable = import.meta.env.DEV
   ? fetch(base + "/available").then(r => r.json()).then(value => value.available === true, () => false)
   : Promise.resolve(false);
 
-async function post<T>(path: string, body: object, keepalive = false): Promise<T> {
+async function post<T>(path: string, body: object, keepalive = false, signal?: AbortSignal): Promise<T> {
   const res = await fetch(base + "/" + path, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive,
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive, signal,
   });
   if (!res.headers.get("content-type")?.includes("application/json")) {
     throw new Error("Запустите SIFT через npm run dev.");
@@ -115,6 +119,48 @@ export function registerProjectImport(path: string) {
 
 export function inspectImportCsv(source: NativeImportFile, header: boolean, delimiter: string) {
   return post<NativePreview>("import-preview", { id: source.id, header, delimiter: delimiter === "\t" ? "tab" : delimiter });
+}
+
+export function pickMergeDirectory() {
+  return post<{ id?: string; name?: string; cancelled?: boolean }>("merge-directory", {});
+}
+
+export function profileImportWorkbook(source: NativeImportFile, signal?: AbortSignal) {
+  return post<{ expanded: number; sheets: string[] }>("import-workbook", { id: source.id, mode: "profile" }, false, signal);
+}
+
+export function inspectImportWorkbook(source: NativeImportFile, options: {
+  mode: "initial" | "full" | "range"; directory?: string; sheet?: string; range?: string; headers?: boolean; drop?: boolean;
+}, signal?: AbortSignal) {
+  return post<{ sheets: string[]; tables: { sheet: string; range: string; confirmed: boolean; data: ParsedData }[]; complete: boolean }>(
+    "import-workbook", { id: source.id, ...options }, false, signal);
+}
+
+export async function previewMerge(id: string, plan: MergePlan, signal: AbortSignal, progress: (value: MergeProgress) => void) {
+  const timer = window.setInterval(() => {
+    void fetch(base + "/merge-progress?id=" + encodeURIComponent(id), { signal })
+      .then(res => res.json()).then(progress).catch(() => {});
+  }, 350);
+  try {
+    return await post<MergePreview>("merge-preview", { id, plan }, false, signal);
+  } finally {
+    window.clearInterval(timer);
+  }
+}
+
+export async function selectMerged(id: string, restore = false) {
+  await Promise.allSettled(closing);
+  const selection = await post<NativePreview & { plan: MergePlan; preview: MergePreview }>(restore ? "merge-restore" : "merge-activate", { id });
+  void refreshPowerProfile();
+  return selection;
+}
+
+export function exportMergeUrl(id: string) {
+  return base + "/merge-export?id=" + encodeURIComponent(id);
+}
+
+export function renameMerge(id: string, names: string[]) {
+  return post<{ ok: boolean }>("merge-labels", { id, names });
 }
 
 export async function readImportFile(source: NativeImportFile) {
@@ -444,7 +490,7 @@ function reportPower(workerQuota?: number) {
     : "Замеры памяти процессов CSV пока недоступны.";
   const states: Record<string, string> = { paused: "Пауза", "ram-brake": "Защита ОЗУ",
     "cpu-brake": "Защита ЦП", "memory-headroom": "Ожидание свободной ОЗУ", recovering: "Восстановление", "auto-reducing": "Снижение темпа",
-    "telemetry-unavailable": "Щадящий режим", manual: "Ручной", auto: "Авто" };
+    "telemetry-unavailable": "Щадящий режим", manual: "Ручной", auto: "Авто", merge: "Объединение таблиц", memory: "Ожидание свободной ОЗУ" };
   powerReading.textContent = (power.simulated ? "Симуляция" : "Реальное устройство") + " · "
     + (states[power.reason] ?? power.reason) + " · ЦП " + (power.cpu?.toFixed(1) ?? "—")
     + "% · ОЗУ " + (power.ram ?? "—") + "% · квота " + number.format(quota)

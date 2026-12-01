@@ -18,6 +18,10 @@
 #include <map>
 #include <optional>
 #include <string_view>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace {
 using namespace std::chrono;
@@ -260,6 +264,52 @@ struct Results {
 
 bool option_index(int value) { return value >= -1 && value < 2048; }
 
+void scan_rows(int width, const Options& options) {
+    if (width < 1 || width > 2048) throw std::runtime_error("Invalid stream width");
+    for (const auto column : {options.histogram_column, options.date_column, options.sum_column,
+             options.scatter_x, options.scatter_y, options.chart.first, options.chart.second}) {
+        if (column >= width) throw std::runtime_error("Selected stream column is out of range");
+    }
+#ifdef _WIN32
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1) throw std::runtime_error("Cannot open binary input");
+#endif
+    const auto started = steady_clock::now();
+    auto published = started;
+    std::uint64_t prior_rows = 0;
+    const sift::WorkControl control(false);
+    Results results(options);
+    sift::Row row(width);
+    const auto publish = [&](bool done, steady_clock::time_point now) {
+        const auto seconds_elapsed = std::max(duration<double>(now - published).count(), 0.001);
+        results.write(0, 0, done, control, results.rows, (results.rows - prior_rows) / seconds_elapsed,
+            duration_cast<milliseconds>(now - started).count(), false);
+        published = now;
+        prior_rows = results.rows;
+    };
+    for (;;) {
+        const auto frame = std::cin.get();
+        if (frame == 0) break;
+        if (frame != 1) throw std::runtime_error("Unexpected end of merged rows");
+        std::uint64_t row_bytes = 0;
+        for (auto& field : row) {
+            std::array<unsigned char, 4> length{};
+            if (!std::cin.read(reinterpret_cast<char*>(length.data()), length.size())) {
+                throw std::runtime_error("Incomplete merged row");
+            }
+            std::uint32_t size = 0;
+            for (unsigned i = 0; i < length.size(); ++i) size |= std::uint32_t{length[i]} << (8 * i);
+            row_bytes += size;
+            if (row_bytes > 16 * 1024 * 1024) throw std::runtime_error("Merged row exceeds 16 MiB");
+            field.resize(size);
+            if (size && !std::cin.read(field.data(), field.size())) throw std::runtime_error("Incomplete merged field");
+        }
+        results.add(row, row.size(), results.rows);
+        const auto now = steady_clock::now();
+        if (results.rows == 1 || now - published >= milliseconds{200}) publish(false, now);
+    }
+    publish(true, steady_clock::now());
+}
+
 void inspect(sift::CsvReader& reader, char delimiter, bool headers, std::uintmax_t total) {
     sift::Row first;
     if (!sift::next_preview_record(reader, first)) throw std::runtime_error("CSV file has no records");
@@ -482,9 +532,9 @@ std::string ascii(const Argument* arg) {
 
 int run(int argc, Argument** argv) {
 #ifdef _WIN32
-    if (argc == 2 && (ascii(argv[1]) == "pick" || ascii(argv[1]) == "pick-many")) {
+    if (argc == 2 && (ascii(argv[1]) == "pick" || ascii(argv[1]) == "pick-many" || ascii(argv[1]) == "pick-folder")) {
         const bool multiple = ascii(argv[1]) == "pick-many";
-        const auto paths = sift::pick_files(multiple);
+        const auto paths = sift::pick_files(multiple, ascii(argv[1]) == "pick-folder");
         const auto print_path = [](const std::filesystem::path& path) {
             const auto utf8 = path.u8string();
             quoted(std::cout, {reinterpret_cast<const char*>(utf8.data()), utf8.size()});
@@ -508,22 +558,55 @@ int run(int argc, Argument** argv) {
     }
 #endif
     if (argc < 5) throw std::runtime_error(
-        "Usage: sift-native inspect PATH DELIMITER HEADER | scan PATH DELIMITER HEADER HIST MIN MAX BINS DATE SUM PERIOD [SCATTER_X SCATTER_Y]");
+        "Usage: sift-native inspect PATH DELIMITER HEADER | rows PATH DELIMITER HEADER [COLUMN ...] | scan PATH DELIMITER HEADER HIST MIN MAX BINS DATE SUM PERIOD [SCATTER_X SCATTER_Y]");
     const auto mode = ascii(argv[1]);
+    const bool streamed = mode == "scan-rows";
     const std::filesystem::path path(argv[2]);
-    if (!std::filesystem::is_regular_file(path)) throw std::runtime_error("Expected a regular CSV file");
-    const auto total = std::filesystem::file_size(path);
-    auto delim = ascii(argv[3]);
-    if (delim == "tab") delim = "\t";
-    if (delim == "auto") delim = sift::detect_delimiter(path);
-    if (delim.size() != 1 || std::string_view(",;\t|").find(delim.front()) == std::string_view::npos) {
-        throw std::runtime_error("Unsupported CSV delimiter");
+    std::uintmax_t total = 0;
+    std::optional<sift::CsvReader> reader;
+    char delim{};
+    if (!streamed) {
+        if (!std::filesystem::is_regular_file(path)) throw std::runtime_error("Expected a regular CSV file");
+        total = std::filesystem::file_size(path);
+        auto requested = ascii(argv[3]);
+        if (requested == "tab") requested = "\t";
+        if (requested == "auto") requested = sift::detect_delimiter(path);
+        if (requested.size() != 1 || std::string_view(",;\t|").find(requested.front()) == std::string_view::npos) {
+            throw std::runtime_error("Unsupported CSV delimiter");
+        }
+        delim = requested.front();
+        reader.emplace(path, delim);
     }
     const auto header = ascii(argv[4]);
     if (header != "0" && header != "1") throw std::runtime_error("HEADER must be 0 or 1");
-    sift::CsvReader reader(path, delim.front());
     if (mode == "inspect" && argc == 5) {
-        inspect(reader, delim.front(), header == "1", total);
+        inspect(*reader, delim, header == "1", total);
+        return 0;
+    }
+    if (mode == "rows") {
+        std::vector<int> columns;
+        for (int arg = 5; arg < argc; ++arg) {
+            const auto index = integer(ascii(argv[arg]));
+            if (!index || *index < 0 || *index >= 2048 || (!columns.empty() && columns.back() >= *index)) {
+                throw std::runtime_error("Expected sorted, unique CSV columns from 0 to 2047");
+            }
+            columns.push_back(*index);
+        }
+        sift::Row row;
+        std::uint64_t position = 0;
+        if (header == "1" && sift::next_preview_record(*reader, row)) ++position;
+        if (!columns.empty()) reader->project(columns);
+        while (reader->next(row)) {
+            ++position;
+            if (reader->fields() == 0) continue;
+            std::cout << '[' << position << ',' << reader->bytes() << ",[";
+            for (std::size_t i = 0; i < row.size(); ++i) {
+                if (i) std::cout << ',';
+                quoted(std::cout, row[i]);
+            }
+            std::cout << "]]\n";
+        }
+        std::cout << "[0," << reader->bytes() << ",null]\n";
         return 0;
     }
     std::filesystem::path checkpoint_path;
@@ -535,7 +618,9 @@ int run(int argc, Argument** argv) {
     }
     const bool controlled = ascii(argv[argc - 1]) == "controlled";
     const int scan_args = argc - static_cast<int>(controlled);
-    if (mode != "scan" || (scan_args != 12 && scan_args != 14 && scan_args != 15)) throw std::runtime_error("Invalid scan arguments");
+    if ((mode != "scan" && !streamed) || (scan_args != 12 && scan_args != 14 && scan_args != 15)) {
+        throw std::runtime_error("Invalid scan arguments");
+    }
 
     Options o;
     o.histogram_column = integer(ascii(argv[5])).value_or(-2);
@@ -590,7 +675,8 @@ int run(int argc, Argument** argv) {
                                        || o.bins < 1 || o.bins > 512))) {
         throw std::runtime_error("Invalid aggregation settings");
     }
-    scan(reader, header == "1", o, total, controlled, checkpoint_path, checkpoint_key);
+    if (streamed) scan_rows(integer(ascii(argv[2])).value_or(0), o);
+    else scan(*reader, header == "1", o, total, controlled, checkpoint_path, checkpoint_key);
     return 0;
 }
 }

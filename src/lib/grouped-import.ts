@@ -9,6 +9,7 @@ export type GroupedImport = {
   extra: Group;
   match: Match & { keyType: NonNullable<Match["keyType"]> };
   matched: number;
+  provisional?: boolean;
 };
 
 export const MAX_PREPARED_CELLS = 8_000_000;
@@ -122,4 +123,56 @@ export function suggestGroupedImportWithUnrelated(data: Map<string, ParsedData>)
   // Exclude only tables with no shared named field. Keep ambiguous links for manual review.
   const related = new Map([...data].filter(([id]) => [...namesByTable.get(id)!].some(name => counts.get(name)! > 1)));
   if (related.size < data.size) return suggestGroupedImport(related);
+}
+
+/** Large inputs only provide samples. A suggestion can identify a common key, but cannot count its matches yet. */
+export function suggestLargeGroupedImport(data: Map<string, ParsedData>, sizes: ReadonlyMap<string, number>): GroupedImport | undefined {
+  if (data.size < 3) return;
+  const groups = new Map<string, Group>();
+  for (const [id, table] of data) {
+    const names = table.headers.map(headerKey);
+    if (!table.hasHeaders || !table.rows.length || names.includes("") || new Set(names).size !== names.length) return;
+    const schema = names.map((name, i) => {
+      const kind = columnProfile(table, i).kind;
+      const numericFlags = kind === "mixed" && table.columnTypes[i].type === "boolean" &&
+        table.rows.every(row => row[i] == null || row[i] === "" || row[i] === 0 || row[i] === 1 || row[i] === "0" || row[i] === "1");
+      return [name, numericFlags ? "numeric" : kind] as const;
+    });
+    if (schema.some(([, type]) => type === "mixed" || type === "empty")) return;
+    const signature = JSON.stringify(schema.sort(([a], [b]) => a.localeCompare(b, "ru")));
+    const group = groups.get(signature) ?? { tables: [], headers: table.headers, rowCount: 0 };
+    group.tables.push(id);
+    group.rowCount += table.rowCount;
+    groups.set(signature, group);
+  }
+  if (groups.size !== 2) return;
+  const size = (group: Group) => Math.max(0, ...group.tables.map(id => sizes.get(id) ?? 0));
+  const [main, extra] = [...groups.values()].sort((a, b) => size(b) - size(a) || b.rowCount - a.rowCount);
+  return candidate(main, extra) ?? candidate(extra, main);
+
+  function candidate(main: Group, extra: Group): GroupedImport | undefined {
+    const first = data.get(main.tables[0])!, second = data.get(extra.tables[0])!;
+    const candidates: GroupedImport["match"][] = [];
+    for (const [left, name] of main.headers.entries()) {
+      const right = columnByName(second, name);
+      if (right < 0) continue;
+      const pair = { table: extra.tables[0], left, right };
+      const keyType = joinKeyType(first, second, pair);
+      if (!keyType) continue;
+      const keys = new Set<string>();
+      let unique = true;
+      for (const id of extra.tables) {
+        const table = data.get(id)!;
+        const at = columnByName(table, name);
+        for (const row of table.rows) {
+          const key = rowKey(row[at], keyType);
+          if (!key || keys.has(key)) { unique = false; break; }
+          keys.add(key);
+        }
+        if (!unique) break;
+      }
+      if (unique && keys.size) candidates.push({ ...pair, keyType });
+    }
+    if (candidates.length === 1) return { main, extra, match: candidates[0], matched: 0, provisional: true };
+  }
 }

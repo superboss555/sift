@@ -111,13 +111,12 @@ export function detectWorkbookTables(source: WorkbookSource): { sheet: string; r
 }
 
 const formattedCells = new WeakMap<XLSX.WorkSheet, { row: number; column: number; text: string }[]>();
-
-function excelDate(cell: XLSX.CellObject, date1904: boolean) {
-  if (cell.t !== "n" || typeof cell.v !== "number" || typeof cell.z !== "string" || !XLSX.SSF.is_date(cell.z)) return;
+export function excelDate(cell: XLSX.CellObject, date1904: boolean, excelFormats = XLSX.SSF) {
+  if (cell.t !== "n" || typeof cell.v !== "number" || typeof cell.z !== "string" || !excelFormats.is_date(cell.z)) return;
   const format = cell.z.replace(/"[^"]*"|\\.|\[(?![hms]+\])[^\]]*\]/gi, "");
   const hasTime = /h|s|am\/pm|\[m+\]/i.test(format);
   if (hasTime && !/y|d|m{3,}/i.test(format)) return cell.w;
-  const date = XLSX.SSF.parse_date_code(cell.v, { date1904 });
+  const date = excelFormats.parse_date_code(cell.v, { date1904 });
   if (!date) return cell.w;
   const pad = (value: number) => String(value).padStart(2, "0");
   const day = String(date.y).padStart(4, "0") + "-" + pad(date.m) + "-" + pad(date.d);

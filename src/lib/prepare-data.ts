@@ -18,7 +18,7 @@ export interface Recipe {
   allowMultiple: boolean;
 }
 
-const empty = (value: Cell | undefined) => value == null || (typeof value === "string" && !value.trim());
+export const empty = (value: Cell | undefined) => value == null || (typeof value === "string" && !value.trim());
 const number = (value: Cell) => Number(String(value).trim().replace(",", "."));
 const decimal = /^[+-]?(?:\d+[.,]?\d*|[.,]\d+)(?:e[+-]?\d+)?$/i;
 const spreadsheetError = /^#(?:DIV\/0!|VALUE!|REF!|NAME\?|N\/A|NUM!|NULL!|SPILL!|CALC!|GETTING_DATA)$/i;
@@ -49,7 +49,7 @@ export function keyFor(value: Cell, type: ColumnType["type"] | "text"): string {
   return str;
 }
 
-function typeMatches(value: Cell, type: ColumnType["type"]): boolean {
+export function typeMatches(value: Cell, type: ColumnType["type"]): boolean {
   if (empty(value)) return true;
   const text = String(value).trim();
   if (spreadsheetError.test(text)) return false;
@@ -74,6 +74,26 @@ export function editValue(text: string, type: ColumnType["type"]): Cell {
 }
 
 const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
+
+export function duplicateKey(columns: readonly ColumnType[], row: readonly Cell[]): string {
+  return JSON.stringify(columns.map(({ type }, i) => {
+    const value = row[i] ?? null;
+    if (empty(value)) return null;
+    if (!typeMatches(value, type)) return value;
+    if (type === "numeric" && !numericCode(String(value).trim())) return number(value);
+    if (type === "date" || type === "datetime" || type === "boolean") return keyFor(value, type);
+    return value;
+  }));
+}
+
+export function compareCells(x: Cell, y: Cell, type: ColumnType["type"], descending: boolean) {
+  if (empty(x) || empty(y)) return Number(empty(x)) - Number(empty(y));
+  const xValid = typeMatches(x, type), yValid = typeMatches(y, type);
+  if (xValid !== yValid) return Number(yValid) - Number(xValid);
+  const order = type === "numeric" && xValid && !numericCode(String(x).trim()) && !numericCode(String(y).trim())
+    ? number(x) - number(y) : collator.compare(keyFor(x, type), keyFor(y, type));
+  return descending ? -order : order;
+}
 
 export function workRows(
   data: ParsedData, clean: Clean, sort?: Sort, edits: readonly Edit[] = [], removed?: CleanupReading,
@@ -100,15 +120,7 @@ export function workRows(
       continue;
     }
     if (clean.duplicates) {
-      const key = JSON.stringify(data.columnTypes.map((column, i) => {
-        const value = row[i] ?? null;
-        if (empty(value)) return null;
-        const { type } = column;
-        if (!typeMatches(value, type)) return value;
-        if (type === "numeric" && !numericCode(String(value).trim())) return number(value);
-        if (type === "date" || type === "datetime" || type === "boolean") return keyFor(value, type);
-        return value;
-      }));
+      const key = duplicateKey(data.columnTypes, row);
       if (seen.has(key)) {
         if (removed) removed.duplicates++;
         continue;
@@ -120,15 +132,7 @@ export function workRows(
   if (sort) {
     const { column, descending } = sort;
     const type = data.columnTypes[column]?.type ?? "mixed";
-    rows.sort((a, b) => {
-      const x = a[column], y = b[column];
-      if (empty(x) || empty(y)) return Number(empty(x)) - Number(empty(y));
-      const xValid = typeMatches(x, type), yValid = typeMatches(y, type);
-      if (xValid !== yValid) return Number(yValid) - Number(xValid);
-      const order = type === "numeric" && xValid && !numericCode(String(x).trim()) && !numericCode(String(y).trim())
-        ? number(x) - number(y) : collator.compare(keyFor(x, type), keyFor(y, type));
-      return descending ? -order : order;
-    });
+    rows.sort((a, b) => compareCells(a[column], b[column], type, descending));
   }
   return rows;
 }

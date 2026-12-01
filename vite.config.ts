@@ -202,6 +202,12 @@ function siftDevExtras(): Plugin {
             res.end(LARGE_CSV_BROWSER_MESSAGE);
             return;
           }
+          if (ext === "xlsx" && (await fs.stat(actual)).size > BROWSER_CSV_MAX_BYTES) {
+            res.statusCode = 413;
+            res.setHeader("Content-Type", "text/plain; charset=utf-8");
+            res.end("Для большого XLSX запустите локальное ядро и откройте файл повторно.");
+            return;
+          }
           const data = await fs.readFile(actual);
 
           const mime =
@@ -234,7 +240,8 @@ export default defineConfig({
     // Явно фиксируем: dev-сервер не открывает браузер сам.
     // Иначе на Windows окно Edge выводится на передний план.
     open: false,
-    fs: { deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/" + nativeWorkspaceDir + "/**"] },
+    fs: { deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/" + nativeWorkspaceDir + "/**",
+      "**/sift-merge-??????/**", "**/sift-xlsx-??????/**"] },
     watch: {
       ignored: ["**/public/datasets/**"],
     },

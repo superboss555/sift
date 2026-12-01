@@ -10,9 +10,11 @@ import {
 import { composeRows, editValue, headerKey, resultHeaders, uniqueHeaders, withOutputColumnNames, withUniqueHeaders, workRows,
   type Clean, type CleanupReading, type Edit, type Field, type JoinReading, type OutputColumnNames, type Recipe, type Sort } from "./lib/prepare-data.js";
 import { columnProfile, fieldId, joinKeyType, kinds, planAppend, suggestJoin, type AppendChoice } from "./lib/column-alignment.js";
-import { groupInputs, MAX_PREPARED_CELLS, suggestGroupedImportWithUnrelated, type GroupedImport } from "./lib/grouped-import.js";
+import { groupInputs, MAX_PREPARED_CELLS, suggestGroupedImportWithUnrelated, suggestLargeGroupedImport, type GroupedImport } from "./lib/grouped-import.js";
+import type { MergeEdit, MergeGroup, MergePlan, MergePreview } from "./lib/merge-plan.js";
 import { inspectImportCsv, nativeAvailable, pickImportFiles, readImportFile,
-  registerProjectImport, type NativeImportFile, type NativePreview } from "./native-stream.js";
+  registerProjectImport, exportMergeUrl, inspectImportWorkbook, pickMergeDirectory, previewMerge, profileImportWorkbook, renameMerge,
+  type NativeImportFile, type NativePreview } from "./native-stream.js";
 
 type InputFile = File | NativeImportFile;
 interface Source {
@@ -20,6 +22,7 @@ interface Source {
   name: string;
   size: number;
   workbook?: WorkbookSource;
+  streamed?: { sheets: string[]; complete: boolean };
   file?: File;
   native?: NativeImportFile;
   active?: NativePreview;
@@ -35,6 +38,7 @@ interface Table {
   data: ParsedData;
   full?: ParsedData;
   options: LoadOptions;
+  provisional?: boolean;
 }
 
 export type PreparedSelection = {
@@ -44,6 +48,7 @@ export type PreparedSelection = {
   joins?: JoinReading[];
   columnNames?: OutputColumnNames;
   native?: { id: string; active: boolean; header: boolean; delimiter: string; columns: number[] };
+  merge?: { id: string; plan: MergePlan; preview: MergePreview; restored?: boolean };
 };
 export const nativeData = (preview: NativePreview, header: boolean, delimiter: string): ParsedData => ({
   headers: preview.headers,
@@ -203,6 +208,11 @@ export class ImportWorkspace {
   private batchBusy = false;
   private prepareBusy = false;
   private revision = 0;
+  private useDisk = false;
+  private mergeDirty = false;
+  private mergeEdits: MergeEdit[] = [];
+  private mergeDirectory?: { id?: string; name: string };
+  private mergeRequest?: AbortController;
   private pickerOpen = false;
   private readonly upload = el("page-upload");
   private readonly prepare = el("page-prepare");
@@ -246,6 +256,7 @@ export class ImportWorkspace {
       window.scrollTo(0, 0);
     });
     this.finish.addEventListener("click", () => void this.build(true));
+    el("prepare-cancel-merge").addEventListener("click", () => this.mergeRequest?.abort());
     this.preview.addEventListener("click", event => void this.previewClick(event.target as HTMLElement));
     this.preview.addEventListener("input", event => {
       const input = event.target as HTMLInputElement;
@@ -368,14 +379,27 @@ export class ImportWorkspace {
               try { await this.fullData(table); }
               catch { errors.push(source.name + " — доступны сведения только по образцу CSV."); }
             }
+          } else if (native && /\.xlsx$/i.test(source.name) &&
+            (source.size > BROWSER_CSV_MAX_BYTES || (await profileImportWorkbook(native)).expanded > 128 * 1024 ** 2)) {
+            await this.streamWorkbook(source, "initial");
           } else {
-            source.workbook = await readWorkbook(await readFile());
-            const problems: string[] = [];
-            for (const { sheet, range } of detectWorkbookTables(source.workbook)) {
-              try { source.tables.push(this.readSheet(source, sheet, range)); }
-              catch (error) { problems.push(sheet + " — " + (error as Error).message); }
+            if (file && /\.xlsx$/i.test(file.name) && file.size > BROWSER_CSV_MAX_BYTES) {
+              throw new Error("Большой XLSX откройте через кнопку Проводника или из проекта для чтения диапазонов.");
             }
-            errors.push(...problems.map(problem => source.name + " / " + problem));
+            try {
+              source.workbook = await readWorkbook(await readFile());
+            } catch (error) {
+              if (!native || !/\.xlsx$/i.test(source.name)) throw error;
+              await this.streamWorkbook(source, "initial");
+            }
+            if (source.workbook) {
+              const problems: string[] = [];
+              for (const { sheet, range } of detectWorkbookTables(source.workbook)) {
+                try { source.tables.push(this.readSheet(source, sheet, range)); }
+                catch (error) { problems.push(sheet + " — " + (error as Error).message); }
+              }
+              errors.push(...problems.map(problem => source.name + " / " + problem));
+            }
           }
           this.sources.push(source);
           this.refreshPreviews();
@@ -400,6 +424,26 @@ export class ImportWorkspace {
     return this.makeTable(source, data, settings, sheet, range);
   }
 
+  private async streamWorkbook(source: Source, mode: "initial" | "full") {
+    const response = await inspectImportWorkbook(source.native!, { mode, directory: this.mergeDirectory?.id });
+    const previous = source.tables;
+    source.streamed = { sheets: response.sheets, complete: response.complete };
+    source.tables = response.tables.map(table => {
+      const prior = previous.find(item => item.sheet === table.sheet && item.range && rangeLabel(item.range) === table.range);
+      if (prior && !prior.provisional) return prior;
+      return { ...this.makeTable(source, table.data, {}, table.sheet, parseRange(table.range)), provisional: !table.confirmed };
+    });
+    source.memory = undefined;
+  }
+
+  private async streamRange(source: Source, sheet: string, range: Range, options: LoadOptions = {}) {
+    const result = await inspectImportWorkbook(source.native!, { mode: "range", sheet, range: rangeLabel(range),
+      directory: this.mergeDirectory?.id, headers: options.hasHeaders, drop: options.dropFirstRow });
+    const table = result.tables[0];
+    if (!table) throw new Error("В начале диапазона нет заголовков или строк для образца. Проверьте его границы.");
+    return this.makeTable(source, table.data, options, sheet, range);
+  }
+
   restore(data: ParsedData, file?: File, active?: NativePreview, key?: string, columns?: number[], identity?: PreparedFileIdentity,
     columnNames?: OutputColumnNames) {
     const source: Source = {
@@ -417,6 +461,15 @@ export class ImportWorkspace {
     };
     if (columns) this.hidden = new Set(data.headers.flatMap((_, i) => columns.includes(i) ? [] : [table.id + ":" + i]));
     this.refreshPreviews();
+  }
+
+  restoreMerge(data: ParsedData, key: string, id: string, plan: MergePlan, preview: MergePreview) {
+    this.restore(data, undefined, undefined, key);
+    this.result = { data, key, merge: { id, plan, preview, restored: true } };
+    this.resultClean = { ...plan.clean };
+    this.resultSort = plan.sort && { ...plan.sort };
+    this.mergeEdits = [...plan.edits];
+    this.mergeDirty = false;
   }
 
   private tables() {
@@ -461,6 +514,10 @@ export class ImportWorkspace {
       <header class="import-file-head"><div><h2>${safe(source.name)}</h2>
       <p class="import-note">${source.size ? safe(formatBytes(source.size)) + " · " : ""}${fmt.format(source.tables.length)} табл.</p></div>
       <button type="button" class="toolbar-btn" data-remove-file="${source.id}" aria-label="Убрать ${safe(source.name)}">Убрать файл</button></header>
+      ${source.streamed && !source.streamed.complete ? `<div class="import-base-choice" data-source="${source.id}">
+        <p class="import-note">Проверено начало листов. Можно найти все таблицы или указать нужный диапазон.</p>
+        <button type="button" class="toolbar-btn" data-find-ranges>Найти все таблицы</button>
+        <button type="button" class="toolbar-btn" data-find-directory>Рабочая папка</button></div>` : ""}
       ${this.fileOverview(source)}
       ${source.tables.map(table => {
         const data = table.full ?? table.data;
@@ -492,6 +549,7 @@ export class ImportWorkspace {
             ${delimiter ? `<span class="status-chip info">${delimiter}${table.options.delimiter === "auto" ? " (авто)" : ""}</span>` : ""}
             <span class="status-chip info">Числовых колонок ${fmt.format(numeric)} из ${fmt.format(data.columnCount)}</span>
             <span class="status-chip info">${fmt.format(data.rowCount)} строк ${partial ? "в образце" : "данных"}</span>
+            ${table.provisional ? '<span class="status-chip warn">Границы требуют проверки</span>' : ""}
           </div>
           <h4 class="card-title import-preview-title">Типы колонок</h4>
           <div class="columns import-types">${display.columnTypes.map((type, i) => codes.has(i)
@@ -501,9 +559,9 @@ export class ImportWorkspace {
           ${rows.length ? grid(display, rows) : '<p class="import-note">В образце нет строк данных.</p>'}
         </article>`;
       }).join("")}
-      ${source.workbook ? `<details class="import-add-range" data-source="${source.id}"><summary>Добавить диапазон Excel</summary>
+      ${source.workbook || source.streamed ? `<details class="import-add-range" data-source="${source.id}"><summary>Добавить диапазон Excel</summary>
         <div class="import-controls"><div class="import-control"><div class="import-caption"><label for="sheet-${source.id}">Лист</label>${importHelp("Лист Excel", "Выберите лист, на котором находятся нужные ячейки. Один и тот же адрес на разных листах указывает на разные данные.")}</div>
-          <select id="sheet-${source.id}" data-sheet>${options(source.workbook.workbook.SheetNames.map(name => [name, name]), "")}</select></div>
+          <select id="sheet-${source.id}" data-sheet>${options((source.workbook?.workbook.SheetNames ?? source.streamed!.sheets).map(name => [name, name]), "")}</select></div>
         ${rangeField("add-range-" + source.id)}<button type="button" class="toolbar-btn" data-add-range>Добавить таблицу</button>
         <p class="import-form-error" id="add-range-${source.id}-error" role="alert"></p></div>
       </details>` : ""}
@@ -517,8 +575,34 @@ export class ImportWorkspace {
     if (!button || button.classList.contains("import-help") || this.batchBusy) return;
     this.showError("");
     const changesResult = button.dataset.removeFile || button.hasAttribute("data-remove-table") ||
-      button.hasAttribute("data-update-table") || button.hasAttribute("data-add-range");
+      button.hasAttribute("data-update-table") || button.hasAttribute("data-add-range") || button.hasAttribute("data-find-ranges");
     if (changesResult && !this.mayRebuild()) return;
+    if (button.hasAttribute("data-find-directory")) {
+      try {
+        const directory = await pickMergeDirectory();
+        if (directory.name) {
+          this.mergeDirectory = { id: directory.id, name: directory.name };
+          el("status-line").textContent = "Рабочая папка: " + directory.name;
+        }
+      } catch (error) { this.showError((error as Error).message); }
+      return;
+    }
+    if (button.hasAttribute("data-find-ranges")) {
+      const source = this.sources.find(item => item.id === button.closest<HTMLElement>("[data-source]")?.dataset.source)!;
+      this.batchBusy = this.next.disabled = button.disabled = true;
+      el("status-line").textContent = "Читаем листы " + source.name + "…";
+      try {
+        await this.streamWorkbook(source, "full");
+        this.invalidate();
+      } catch (error) {
+        this.showError((error as Error).message);
+      } finally {
+        this.batchBusy = false;
+        el("status-line").textContent = "";
+        this.refreshPreviews();
+      }
+      return;
+    }
     if (button.dataset.removeFile) {
       this.sources = this.sources.filter(source => source.id !== button.dataset.removeFile);
       this.invalidate();
@@ -546,7 +630,7 @@ export class ImportWorkspace {
         const source = this.sources.find(item => item.id === form.dataset.source)!;
         const sheet = form.querySelector<HTMLSelectElement>("[data-sheet]")!.value;
         const range = parseRange(rangeInput!.value);
-        const table = this.readSheet(source, sheet, range);
+        const table = source.streamed ? await this.streamRange(source, sheet, range) : this.readSheet(source, sheet, range);
         if (!table.data.rows.some(row => row.some(value => value !== null && value !== "")) && !table.data.hasHeaders) {
           throw new Error("В этом диапазоне нет данных.");
         }
@@ -559,7 +643,11 @@ export class ImportWorkspace {
         const settings = { hasHeaders: headers === 1, dropFirstRow: headers === -1,
           delimiter: card.querySelector<HTMLSelectElement>("[data-delimiter]")?.value ?? "auto" };
         const range = rangeInput ? parseRange(rangeInput.value) : undefined;
-        if (range) table.data = readRange(table.source.workbook!, table.source.name, table.sheet!, range, settings);
+        if (range) {
+          table.data = table.source.streamed ? (await this.streamRange(table.source, table.sheet!, range, settings)).data
+            : readRange(table.source.workbook!, table.source.name, table.sheet!, range, settings);
+          table.provisional = false;
+        }
         else if (table.source.native || table.source.active) {
           const source = (table.source.native ?? table.source.active)!;
           table.data = nativeData(await inspectImportCsv(source, settings.hasHeaders, settings.delimiter), settings.hasHeaders, settings.delimiter);
@@ -599,13 +687,15 @@ export class ImportWorkspace {
     this.status.textContent = "";
     this.resultEditing = false;
     this.resultEdits = [];
+    this.mergeEdits = [];
+    this.mergeDirty = false;
     this.resultClean = {};
     this.resultSort = undefined;
     this.resultPage = 0;
   }
 
   private mayRebuild() {
-    return (!this.resultEdits.length && !Object.keys(this.result?.columnNames ?? {}).length) ||
+    return (!this.resultEdits.length && !this.mergeEdits.length && !Object.keys(this.result?.columnNames ?? {}).length) ||
       window.confirm("Изменение сборки может сбросить правки и новые названия столбцов. Продолжить?");
   }
 
@@ -624,12 +714,14 @@ export class ImportWorkspace {
   }
 
   private recommendation(tables: Table[]) {
-    if (tables.length < 3 || tables.some(table => this.isNative(table) && !table.full)) return;
+    if (tables.length < 3 || tables.some(table => table.provisional)) return;
     const entries = tables.map(table => [table.id, table.full ?? table.data] as [string, ParsedData]);
     const cached = this.suggestionCache;
     if (cached?.entries.length === entries.length && entries.every(([id, data], i) =>
       id === cached.entries[i][0] && data === cached.entries[i][1])) return cached.plan;
-    const plan = suggestGroupedImportWithUnrelated(new Map(entries));
+    const large = new Map(tables.filter(table => this.needsDisk(table)).map(table => [table.id, table.source.size]));
+    const plan = large.size ? suggestLargeGroupedImport(new Map(entries), large)
+      : tables.some(table => this.isNative(table) && !table.full) ? undefined : suggestGroupedImportWithUnrelated(new Map(entries));
     this.suggestionCache = { entries, plan };
     return plan;
   }
@@ -658,6 +750,78 @@ export class ImportWorkspace {
   private match(base: Table, other: Table) {
     if (this.joins.has(other.id)) return this.joins.get(other.id)!;
     return suggestJoin(base.full ?? base.data, other.full ?? other.data);
+  }
+
+  private needsDisk(table: Table) {
+    return Boolean(table.source.streamed) || this.isNative(table) && table.source.size > BROWSER_CSV_MAX_BYTES;
+  }
+
+  private diskPlan(recipe: Recipe, inputs: Table[], grouped?: GroupedImport): MergePlan {
+    const data = new Map(inputs.map(table => [table.id, table.full ?? table.data]));
+    let groups: MergeGroup[] = [];
+    if (grouped) {
+      groups = [grouped.main, grouped.extra].map(group => ({
+        table: group.tables[0],
+        parts: group.tables.map(table => ({ table, columns: group.headers.map(name =>
+          data.get(table)!.headers.findIndex(header => headerKey(header) === headerKey(name))) })),
+      }));
+      const base = grouped.main.tables[0], extra = grouped.extra.tables[0];
+      recipe = { base, mode: "join", append: [], joins: [grouped.match], keepUnmatched: this.keepUnmatched,
+        allowMultiple: false, fields: [
+          ...grouped.main.headers.map((_, column) => ({ table: base, column })),
+          ...grouped.extra.headers.flatMap((_, column) => column === grouped.match.right ? [] : [{ table: extra, column }]),
+        ] };
+      recipe.fields = recipe.fields.filter(field => !this.hidden.has(fieldId(field)));
+    }
+    if (!recipe.fields.length) throw new Error("Выберите хотя бы одну колонку результата.");
+    const headers = resultHeaders(recipe, data);
+    const columns = recipe.fields.map((field, i) => ({
+      ...data.get(field.table)!.columnTypes[field.column],
+      name: this.result?.columnNames?.[i] ?? headers[i],
+    }));
+    for (const match of recipe.joins) {
+      if (match.left < 0 || match.right < 0) throw new Error("Выберите оба ключа каждой связи.");
+      if (!grouped) match.keyType = joinKeyType(data.get(recipe.base)!, data.get(match.table)!, match);
+      if (!match.keyType) throw new Error("Выберите два совместимых ключа для связи.");
+    }
+    return {
+      version: 1, recipe, groups, columns,
+      sources: inputs.map(table => {
+        if (table.provisional) throw new Error("Проверьте границы таблицы на листе «" + table.sheet + "» или запустите поиск всех таблиц.");
+        const native = table.source.native ?? table.source.active;
+        if (!native) throw new Error("Для работы через диск откройте все источники из проекта или через Проводник.");
+        return { table: table.id, file: native.id, format: table.data.sourceFormat as "csv" | "xlsx" | "xls",
+          sheet: table.sheet, range: table.range && rangeLabel(table.range),
+          delimiter: table.data.delimiter || "auto", hasHeaders: table.data.hasHeaders, dropFirstRow: table.data.dropFirstRow,
+          columns: table.data.columnTypes };
+      }),
+      clean: { ...this.resultClean }, sort: this.resultSort && { ...this.resultSort }, edits: [...this.mergeEdits],
+      directory: this.mergeDirectory?.id,
+    };
+  }
+
+  private async buildDisk(plan: MergePlan, prototype: ParsedData) {
+    const id = crypto.randomUUID();
+    const controller = this.mergeRequest = new AbortController();
+    const cancel = el<HTMLButtonElement>("prepare-cancel-merge");
+    cancel.hidden = false;
+    try {
+      const preview = await previewMerge(id, plan, controller.signal, progress => {
+        if (this.mergeRequest !== controller) return;
+        const stages = { reading: "Чтение источников", indexing: "Подготовка соединения", sorting: "Сортировка", charts: "Итоговые строки", export: "Экспорт" };
+        this.status.textContent = stages[progress.stage] + " · прочитано " + formatBytes(progress.bytes) +
+          " · строк " + fmt.format(progress.rows) + " · на рабочем диске " + formatBytes(progress.workBytes);
+      });
+      const data: ParsedData = { ...prototype, fileName: "Итоговая таблица", headers: plan.columns.map(column => column.name),
+        columnCount: plan.columns.length, columnTypes: plan.columns, rows: preview.rows.map(row => row.values),
+        rowCount: preview.rows.length, hasHeaders: true, dropFirstRow: false };
+      this.result = { data, key: "merge:" + id, merge: { id, plan, preview, restored: this.result?.merge?.restored },
+        joins: preview.joins };
+      this.mergeDirty = false;
+    } finally {
+      this.mergeRequest = undefined;
+      cancel.hidden = true;
+    }
   }
 
   private async fullData(table: Table) {
@@ -694,7 +858,17 @@ export class ImportWorkspace {
         }
       }
       const inputKey = "import:" + base.id + ":" + this.revision;
-      if (!this.result) {
+      const restore = this.result?.merge?.restored && this.result.merge;
+      const useDisk = Boolean(restore) || this.useDisk ||
+        inputs.some(table => this.needsDisk(table) && (grouped || recipe.mode !== "single" || table.source.streamed));
+      if (useDisk && (!this.result?.merge || this.mergeDirty)) {
+        const plan = restore ? { ...restore.plan,
+          clean: { ...this.resultClean }, sort: this.resultSort, edits: [...this.mergeEdits],
+          columns: restore.plan.columns.map((column, i) => ({ ...column, name: this.result?.columnNames?.[i] ?? column.name })),
+          directory: this.mergeDirectory?.id ?? restore.plan.directory,
+        } : this.diskPlan(recipe, inputs, grouped);
+        await this.buildDisk(plan, base.data);
+      } else if (!this.result) {
         if (!grouped && recipe.mode === "single" && this.isNative(base)) {
           this.result = { data: withUniqueHeaders(base.data), key: inputKey, native: {
             id: (base.source.native ?? base.source.active)!.id, active: Boolean(base.source.active),
@@ -711,6 +885,8 @@ export class ImportWorkspace {
           }
           if (grouped) {
             ({ recipe, data } = groupInputs(grouped, data, this.keepUnmatched));
+            recipe.fields = recipe.fields.filter(field => !this.hidden.has(fieldId(field)));
+            if (!recipe.fields.length) throw new Error("Выберите хотя бы одну колонку результата.");
           } else if (loadedMore && recipe.mode !== "single") {
             recipe = this.makeRecipe(tables).recipe;
             this.renderEditor();
@@ -733,27 +909,34 @@ export class ImportWorkspace {
           // Multiple occurrences of a key can create a result larger than either source.
           for (const row of composeRows(recipe, data, joins)) {
             if ((rows.length + 1) * headers.length > MAX_PREPARED_CELLS) {
+              if (inputs.every(table => table.source.native || table.source.active)) {
+                rows.length = 0;
+                this.useDisk = true;
+                await this.buildDisk(this.diskPlan(recipe, inputs, grouped), base.data);
+                break;
+              }
               throw new Error("Результат слишком велик для памяти браузера. Проверьте повторы в ключах или выберите меньше полей.");
             }
             rows.push(row);
           }
           const name = recipe.mode === "single" ? base.source.name : "Итоговая таблица";
-          this.result = { data: withRows({ ...base.data, fileName: name, headers, columnCount: headers.length }, rows), key: inputKey, joins };
+          this.result ??= { data: withRows({ ...base.data, fileName: name, headers, columnCount: headers.length }, rows), key: inputKey, joins };
         }
       }
       this.renderResult();
       if (continueToCharts) {
         const result = this.result;
-        const rows = result.native ? result.data.rows : workRows(result.data, this.resultClean, this.resultSort, this.resultEdits);
+        if (!result) throw new Error("Сначала соберите предпросмотр.");
+        const rows = result.native || result.merge ? result.data.rows : workRows(result.data, this.resultClean, this.resultSort, this.resultEdits);
         if (!result.native && !rows.length) throw new Error("В итоговой таблице нет строк для диаграмм. Проверьте ключи, режим совпадения и очистку.");
         const prepared = rows === result.data.rows ? result.data : withRows(result.data, rows);
         const applied = { ...result, data: withOutputColumnNames(prepared, result.columnNames) };
-        if (!grouped && !result.native && recipe.mode === "single") applied.fileIdentity = await this.rememberFileIdentity(base.source);
+        if (!grouped && !result.native && !result.merge && recipe.mode === "single") applied.fileIdentity = await this.rememberFileIdentity(base.source);
         await this.apply(applied);
       }
       this.status.textContent = "";
     } catch (error) {
-      this.status.textContent = (error as Error).message;
+      this.status.textContent = (error as Error).name === "AbortError" ? "Предпросмотр отменён." : (error as Error).message;
     } finally {
       this.setPrepareBusy(false);
     }
@@ -783,6 +966,10 @@ export class ImportWorkspace {
     const recommended = this.recommendation(tables);
     if (!recommended) this.suggested = false;
     const grouped = this.suggested ? recommended : undefined;
+    const diskInputs = grouped ? tables.filter(table => grouped.main.tables.includes(table.id) || grouped.extra.tables.includes(table.id)) : inputs;
+    const diskRequired = diskInputs.some(table => this.needsDisk(table) && (grouped || recipe.mode !== "single" || table.source.streamed)) ||
+      Boolean(this.result?.merge?.restored);
+    const diskAvailable = diskRequired || diskInputs.every(table => table.source.native || table.source.active);
     const used = new Set(grouped ? [...grouped.main.tables, ...grouped.extra.tables] : inputs.map(table => table.id));
     const titles = new Map(tables.map(table => [table.id, this.tableName(table)]));
     const outsidePlan = recommended ? tables.filter(table =>
@@ -867,20 +1054,27 @@ export class ImportWorkspace {
         ${grouped ? '<button type="button" class="toolbar-btn" data-command="manual">Настроить вручную</button>'
           : '<button type="button" class="toolbar-btn import-primary" data-command="recommend">Собрать рекомендованный вариант</button>'}</div>
       <div class="import-group-flow">
-        <div class="import-group"><span>Основные строки</span><strong>${fmt.format(recommended.main.rowCount)} строк из ${fmt.format(recommended.main.tables.length)} таблиц</strong>
+        <div class="import-group"><span>Основные строки</span><strong>${recommended.provisional ? "" : fmt.format(recommended.main.rowCount) + " строк из "}${fmt.format(recommended.main.tables.length)} таблиц</strong>
           <small>${safe(related(recommended.main))}</small><small>${safe(recommended.main.headers.join(" · "))}</small></div>
         <div class="import-group-link"><span aria-hidden="true">+</span><strong>${safe(recommended.main.headers[recommended.match.left])}</strong></div>
-        <div class="import-group"><span>Дополнительные поля</span><strong>${fmt.format(recommended.extra.rowCount)} строк из ${fmt.format(recommended.extra.tables.length)} таблиц</strong>
+        <div class="import-group"><span>Дополнительные поля</span><strong>${recommended.provisional ? "" : fmt.format(recommended.extra.rowCount) + " строк из "}${fmt.format(recommended.extra.tables.length)} таблиц</strong>
           <small>${safe(related(recommended.extra))}</small><small>${safe(recommended.extra.headers.filter((_, i) => i !== recommended.match.right).join(" · "))}</small></div>
       </div>
-      <p class="import-note">Внутри каждой группы строки складываются. Дополнительные поля заполняются для ${fmt.format(recommended.matched)} совпавших строк.</p>
+      <p class="import-note">Внутри каждой группы строки складываются. ${recommended.provisional
+        ? "Связь предложена по образцам и схеме. Проверьте ключ перед запуском. Количество совпадений известно только после чтения."
+        : "Дополнительные поля заполняются для " + fmt.format(recommended.matched) + " совпавших строк."}</p>
       ${outsidePlan.length ? `<p class="import-plan-excluded"><strong>Вне рекомендации:</strong> ${safe(outsidePlan.map(table => titles.get(table.id)).join(", "))}. Общих названий столбцов с другими таблицами не найдено.</p>` : ""}
-      <div class="import-expected"><strong>${fmt.format(grouped && !this.keepUnmatched ? recommended.matched : recommended.main.rowCount)} строк</strong>
+      <div class="import-expected"><strong>${recommended.provisional ? "Число строк уточняется" : fmt.format(grouped && !this.keepUnmatched ? recommended.matched : recommended.main.rowCount) + " строк"}</strong>
         <strong>${fmt.format(recommended.main.headers.length + recommended.extra.headers.length - 1)} столбцов</strong></div>
       ${grouped ? `<div class="import-match-choice">
         ${unmatched("Какие строки оставить")}
         <p class="import-note">${this.keepUnmatched ? "Записи без пары останутся с пустыми дополнительными полями." : "В итоговую таблицу войдут только записи с найденной парой."} После изменения выбора соберите предпросмотр.</p>
-      </div>` : ""}
+      </div>${grouped.provisional || this.useDisk ? `<details class="import-extra-options" id="prepare-columns" ${showColumns ? "open" : ""}>
+        <summary>Выбрать столбцы результата</summary>
+        <div class="import-fields">${[grouped.main, grouped.extra].map(group => `<div><div class="import-field-list">${group.headers.map((name, column) =>
+          group === grouped.extra && column === grouped.match.right ? "" : `<label><input type="checkbox" data-action="field"
+          data-id="${group.tables[0]}" data-col="${column}" ${this.hidden.has(group.tables[0] + ":" + column) ? "" : "checked"}> ${safe(name)}</label>`).join("")}</div></div>`).join("")}</div>
+        </details>` : ""}` : ""}
     </section>`;
     this.editor.innerHTML = `${showPlan || ""}
     ${grouped ? "" : `<section class="import-panel import-recipe">
@@ -936,6 +1130,12 @@ export class ImportWorkspace {
       <header class="import-table-head"><h2 class="import-caption">Итоговая таблица
         ${importHelp("Итоговая таблица", "Предпросмотр показывает, какие данные получатся с выбранными настройками. Из этой таблицы берутся поля для диаграмм. Правки и очистка выполняются в итоговой таблице.")}</h2>
         <button type="button" class="toolbar-btn" data-command="build">Собрать предпросмотр</button></header>
+      ${diskAvailable ? `<div class="import-base-choice import-merge-controls">
+        <div><label class="import-caption"><input type="checkbox" data-action="merge-disk" ${this.useDisk || diskRequired ? "checked" : ""} ${diskRequired ? "disabled" : ""}> Собирать с использованием диска</label>
+          <p class="import-note">${diskRequired ? "Выбранные источники требуют порционного чтения." : "Рабочая папка нужна для крупных соединений, точной очистки дублей и сортировки."}</p></div>
+        ${this.useDisk || diskRequired ? `<button type="button" class="toolbar-btn" data-command="merge-directory">Рабочая папка</button>
+          <small class="import-note">${safe(this.mergeDirectory?.name ?? "Служебная папка SIFT")}</small>` : ""}
+      </div>` : ""}
       <div id="prepared-table-body"></div>
     </section>
     <details class="import-panel import-source-editor" id="source-table-editor" ${showSource ? "open" : ""}>
@@ -983,9 +1183,33 @@ export class ImportWorkspace {
             <div class="import-output-fields">${headers.map(header => `<span>${safe(header)}</span>`).join("")}</div>` : ""}</div>`;
       return;
     }
-    const { native, joins, columnNames } = this.result;
+    const { native, joins, columnNames, merge } = this.result;
     const data = withOutputColumnNames(this.result.data, columnNames);
     const rename = '<button type="button" class="toolbar-btn" data-command="rename-columns">Переименовать столбцы</button>';
+    if (merge) {
+      const { preview } = merge;
+      let rows = data.rows;
+      if (this.resultEditing && this.mergeEdits.length) {
+        rows = rows.map((row, i) => {
+          const changed = [...row];
+          for (const edit of this.mergeEdits) if (edit.row === preview.rows[i].id) changed[edit.column] = edit.value;
+          return changed;
+        });
+      }
+      body.innerHTML = `<div class="import-result-tools"><p id="prepared-size" class="import-note">
+        ${preview.complete ? fmt.format(rows.length) + " строк для диаграмм" : "Образец: " + fmt.format(rows.length) + " строк"} · ${fmt.format(data.columnCount)} колонок</p>
+        <div class="import-result-actions">${rename}<button type="button" class="toolbar-btn" data-command="result-edit" aria-pressed="${this.resultEditing}">
+          ${this.resultEditing ? "К предпросмотру" : "Редактировать и очистить"}</button>
+          ${!this.mergeDirty && rows.length ? `<a class="toolbar-btn" href="${exportMergeUrl(merge.id)}" download>Экспорт CSV</a>` : ""}</div></div>
+        <p class="import-note">${this.mergeDirty ? "Чтобы обновить образец после настройки, соберите предпросмотр заново."
+          : preview.complete ? "Показан полный результат." : "Итоговые числа уточняются при полном расчёте."}</p>
+        ${preview.joins.length ? `<ul class="import-join-report">${preview.joins.map((reading, i) =>
+          `<li>Связь ${i + 1} · совпали ${fmt.format(reading.matched)} · без пары ${fmt.format(reading.unmatched)} · пустой ключ ${fmt.format(reading.empty)}${reading.multiple ? " · несколько пар " + fmt.format(reading.multiple) : ""}</li>`).join("")}</ul>` : ""}
+        ${this.resultEditing ? cleanControls(data, this.resultClean, this.resultSort) : ""}
+        ${Object.values(this.resultClean).some(Boolean) ? `<p class="import-note">Удалено при предпросмотре: пустых ${preview.removed.empty}, по типу ${preview.removed.invalid}, дублей ${preview.removed.duplicates}.</p>` : ""}
+        ${this.paged({ ...data, rows }, this.resultPage, "result", this.resultEditing)}`;
+      return;
+    }
     if (native) {
       const columns = native.columns;
       const projected = { ...data, headers: columns.map(i => data.headers[i]), rows: data.rows.map(row => columns.map(i => row[i])) };
@@ -1046,6 +1270,14 @@ export class ImportWorkspace {
       });
     }
     else if (command === "build") void this.build(false);
+    else if (command === "merge-directory") {
+      void pickMergeDirectory().then(directory => {
+        if (directory.cancelled || !directory.name) return;
+        this.mergeDirectory = { id: directory.id, name: directory.name };
+        this.mergeDirty = true;
+        this.renderEditor();
+      }).catch(error => { this.status.textContent = (error as Error).message; });
+    }
     else if (command === "materialize") void this.materialize();
     else if (command === "rename-columns") this.openRenameDialog();
     else if (command === "result-edit") {
@@ -1085,7 +1317,7 @@ export class ImportWorkspace {
       error.textContent = "";
       form.querySelector("[aria-invalid]")?.removeAttribute("aria-invalid");
     });
-    form.addEventListener("submit", event => {
+    form.addEventListener("submit", async event => {
       event.preventDefault();
       const used = new Set<string>();
       const names: OutputColumnNames = {};
@@ -1101,6 +1333,18 @@ export class ImportWorkspace {
         }
         used.add(normalized);
         if (value !== result.data.headers[index]) names[index] = value;
+      }
+      if (result.merge) {
+        const apply = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+        apply.disabled = true;
+        try {
+          const headers = result.data.headers.map((name, i) => names[i] ?? name);
+          await renameMerge(result.merge.id, headers);
+          result.merge.plan.columns = result.merge.plan.columns.map((column, i) => ({ ...column, name: headers[i] }));
+        } catch (failure) {
+          error.textContent = (failure as Error).message;
+          return;
+        } finally { apply.disabled = false; }
       }
       result.columnNames = names;
       dialog.close();
@@ -1152,6 +1396,16 @@ export class ImportWorkspace {
       const data = this.result.data;
       const edits = this.resultEdits;
       const entry = { row: Number(row), column: Number(column), value: editValue(input.value, data.columnTypes[Number(column)].type) };
+      if (this.result.merge) {
+        const key = this.result.merge.preview.rows[entry.row]?.id;
+        if (!key) return;
+        const edit: MergeEdit = { row: key, column: entry.column, value: entry.value instanceof Date ? entry.value.toISOString() : entry.value };
+        const i = this.mergeEdits.findIndex(item => item.row === edit.row && item.column === edit.column);
+        if (i < 0) this.mergeEdits.push(edit); else this.mergeEdits[i] = edit;
+        this.mergeDirty = true;
+        this.renderResult();
+        return;
+      }
       const i = edits.findIndex(item => item.row === entry.row && item.column === entry.column);
       if (i < 0) edits.push(entry); else edits[i] = entry;
       this.result.key = "import:" + this.base + ":" + ++this.revision;
@@ -1159,6 +1413,13 @@ export class ImportWorkspace {
       return;
     }
     if (!action) return;
+    if (action === "merge-disk") {
+      if (!this.mayRebuild()) { this.renderEditor(); return; }
+      this.useDisk = input.checked;
+      this.invalidate();
+      this.renderEditor();
+      return;
+    }
     if (!action.startsWith("result-") && !this.mayRebuild()) {
       this.renderEditor();
       return;
@@ -1174,6 +1435,11 @@ export class ImportWorkspace {
         this.resultClean[setting] = input.checked;
       }
       this.resultSort = sort;
+      if (this.result.merge) {
+        this.mergeDirty = true;
+        this.renderResult();
+        return;
+      }
       this.result.key = "import:" + this.base + ":" + ++this.revision;
       this.renderResult();
       return;

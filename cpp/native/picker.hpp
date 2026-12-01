@@ -10,7 +10,7 @@
 #include <vector>
 
 namespace sift {
-inline std::vector<std::filesystem::path> pick_files(bool multiple) {
+inline std::vector<std::filesystem::path> pick_files(bool multiple, bool folders = false) {
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) {
         throw std::runtime_error("Could not initialize the Windows file picker");
     }
@@ -23,8 +23,9 @@ inline std::vector<std::filesystem::path> pick_files(bool multiple) {
     const auto release = [](IFileOpenDialog* value) { value->Release(); };
     const std::unique_ptr<IFileOpenDialog, decltype(release)> owned(dialog, release);
     const COMDLG_FILTERSPEC filter{L"CSV и Excel (*.csv, *.xlsx, *.xls)", L"*.csv;*.xlsx;*.xls"};
-    if (FAILED(dialog->SetFileTypes(1, &filter))
-        || FAILED(dialog->SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST
+    if ((!folders && FAILED(dialog->SetFileTypes(1, &filter)))
+        || FAILED(dialog->SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST
+                                    | (folders ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST)
                                     | (multiple ? FOS_ALLOWMULTISELECT : 0)))) {
         throw std::runtime_error("Could not configure the Windows file picker");
     }

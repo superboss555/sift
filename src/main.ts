@@ -1,7 +1,7 @@
 import "./styles.css";
 import "./monitor.js";
 import {
-  selectNative, scheduleNative, cancelNativeCard,
+  selectNative, selectMerged, scheduleNative, cancelNativeCard,
   stopNative, showNativeToolbar, type NativePreview, type NativeSnapshot, type ChartRequest,
 } from "./native-stream.js";
 import { ImportWorkspace, nativeData, type PreparedSelection } from "./import-ui.js";
@@ -27,6 +27,7 @@ import { MAX_NATIVE_SCANS } from "./lib/csv-limits.js";
 import {
   savePreparedSession,
   saveNativeSession,
+  saveMergedSession,
   loadSession,
   sessionToFile,
 } from "./lib/storage.js";
@@ -309,7 +310,11 @@ async function applyPreparedImport(result: PreparedSelection) {
     const previous = !currentData && result.native?.columns.length === result.data.columnCount ? await loadVizState() : null;
     const legacyLayout = previous?.fileName === result.data.fileName && !previous.workspaceId ? previous : null;
     let nextNative: NativePreview | undefined;
-    if (result.native) {
+    if (result.merge) {
+      stopNative();
+      nextNative = await selectMerged(result.merge.id);
+      await saveMergedSession(nextNative.id, result.data, result.key);
+    } else if (result.native) {
       const { id, active, header, delimiter, columns } = result.native;
       if (active && nativePreview?.id === id) nextNative = nativePreview;
       else {
@@ -335,7 +340,9 @@ async function applyPreparedImport(result: PreparedSelection) {
       return;
     }
   } else if (namesChanged) {
-    if (result.native && nativePreview) {
+    if (result.merge && nativePreview) {
+      await saveMergedSession(nativePreview.id, result.data, result.key);
+    } else if (result.native && nativePreview) {
       const { header, delimiter, columns } = result.native;
       await saveNativeSession(nativePreview.id, nativePreview.name, nativePreview.fileBytes, header, delimiter, result.key, columns, result.columnNames);
     } else {
@@ -508,10 +515,20 @@ async function restoreSession() {
     }
     statusLineEl.textContent = "Восстанавливаем рабочее поле…";
     const vizState = await loadVizState();
-    const workspaceId = session.nativeId ?? (session.preparedKey === "restored" ? undefined : session.preparedKey);
+    const workspaceId = session.mergeId ?? session.nativeId ?? (session.preparedKey === "restored" ? undefined : session.preparedKey);
     const layout = vizState?.fileName === session.fileName && vizState.workspaceId === workspaceId ? vizState : null;
     let file: File | undefined;
     let nativeSourceData: ParsedData | undefined;
+    if (session.mergeId && session.preparedData) {
+      const merged = await selectMerged(session.mergeId, true);
+      nativePreview = merged;
+      currentData = session.preparedData;
+      currentFileName = session.fileName;
+      preparedKey = session.preparedKey ?? "merge:" + merged.id;
+      imports.restoreMerge(currentData, preparedKey, merged.id, merged.plan, merged.preview);
+      if (layout && (layout.workspaceOpen !== undefined || layout.cards.length)) reopenWorkspace(layout);
+      return;
+    }
     if (session.nativeId) {
       const selected = await selectNative("restore", {
         id: session.nativeId, header: session.hasHeaders, delimiter: session.delimiter,
@@ -1875,9 +1892,11 @@ function updateProgressUI() {
     stopped += Number(run.state === "cancelled");
     const pct = percentage(run.processed, run.total, run.state === "done");
     const phase = { running: "Обработано", done: "Готово", error: "Ошибка", cancelled: "Остановлено" }[run.state];
-    run.track.value = pct;
+    const unknown = run.state === "running" && run.total <= 0;
+    if (unknown) run.track.removeAttribute("value");
+    else run.track.value = pct;
     run.footer.dataset.state = run.state;
-    const text = `${phase} ${progressPercent.format(pct)}% · ${run.state === "running" ? "Прошло" : "Время"} ${formatDuration((run.finishedAt ?? now) - run.startedAt)}`;
+    const text = `${unknown ? "В работе" : phase + " " + progressPercent.format(pct) + "%"} · ${run.state === "running" ? "Прошло" : "Время"} ${formatDuration((run.finishedAt ?? now) - run.startedAt)}`;
     if (run.reading.textContent !== text) run.reading.textContent = text;
   }
 
@@ -1885,8 +1904,10 @@ function updateProgressUI() {
   toolbarProgress.style.display = runs.length ? "grid" : "none";
   if (!runs.length) return;
   const overall = percentage(processed, total, done === runs.length);
-  toolbarProgressBar.value = overall;
-  toolbarProgressPct.textContent = progressPercent.format(overall) + "%";
+  const unknown = runs.some(run => run.state === "running" && run.total <= 0);
+  if (unknown) toolbarProgressBar.removeAttribute("value");
+  else toolbarProgressBar.value = overall;
+  toolbarProgressPct.textContent = unknown ? "В работе" : progressPercent.format(overall) + "%";
   toolbarProgressCount.textContent = `Готово ${done} из ${runs.length}`
     + (errors ? ` · Ошибок ${errors}` : "") + (stopped ? ` · Остановлено ${stopped}` : "")
     + (recalculationQueue.size ? ` · В очереди на пересчёт ${recalculationQueue.size}` : "");
@@ -5220,7 +5241,7 @@ function startNativeCard(card: VizCard, restart: boolean): boolean {
   const content = document.createElement("div");
   content.className = "native-card-plot" + (mode === "trend" || mode === "scatter" ? " business-chart" : "");
   body.replaceChildren(content);
-  registerProgressRun(card.id, nativePreview.fileBytes, details);
+  registerProgressRun(card.id, nativePreview.merged ? 0 : nativePreview.fileBytes, details);
   let latest: NativeSnapshot | undefined;
   let histogramRenderer: HistogramRenderer | undefined;
   let barRenderer: BarChartRenderer | undefined;
@@ -5342,6 +5363,21 @@ function startNativeCard(card: VizCard, restart: boolean): boolean {
 }
 
 function nativeCardProgress(message: NativeSnapshot) {
+  if (message.mergeProgress && !message.done) {
+    const { stage, bytes } = message.mergeProgress;
+    const text = stage === "indexing" ? "Подготовка соединения" : stage === "sorting" ? "Сортировка итоговых строк" :
+      stage === "charts" ? "Расчёт диаграммы" : "Чтение источников";
+    return text + " · " + message.rows.toLocaleString("ru-RU") + " строк · " +
+      (bytes / 1024 ** 2).toLocaleString("ru-RU", { maximumFractionDigits: 1 }) + " МиБ обработано";
+  }
+  if (message.mergeProgress?.final) {
+    const { removed, joins } = message.mergeProgress.final;
+    const text = [message.rows.toLocaleString("ru-RU") + " строк"];
+    if (joins.length === 1) text.push("совпали " + joins[0].matched.toLocaleString("ru-RU"));
+    const count = removed.empty + removed.invalid + removed.duplicates;
+    if (count) text.push("удалено " + count.toLocaleString("ru-RU"));
+    return text.join(" · ");
+  }
   return message.rows.toLocaleString("ru-RU") + " строк"
     + (message.checkpointFailed ? " · Не удалось сохранить ход расчёта" : "");
 }

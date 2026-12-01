@@ -6,6 +6,15 @@
 }
 
 #page-upload #error { white-space: pre-line; }
+#prepare-cancel-merge[hidden] { display: none; }
+
+.import-merge-controls {
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 12px 0;
+}
+
+.import-merge-controls small { overflow-wrap: anywhere; }
 
 .import-file {
   margin: 26px 0;
