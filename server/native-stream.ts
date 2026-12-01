@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { createReadStream, unlinkSync } from "node:fs";
+import { createReadStream, unlinkSync, type Stats } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -12,7 +12,7 @@ import type { Plugin } from "vite";
 import { cpuProtectionMs, estimateRowBytes, minBudgetMiB, powerProfile, powerTargets, rowsPerPortion,
   type PowerFallback, type PowerSettings } from "./native-power.js";
 import { readSystemSnapshot } from "./system-monitor.js";
-import { MAX_NATIVE_SCANS } from "../src/lib/csv-limits.js";
+import { BROWSER_CSV_MAX_BYTES, LARGE_CSV_BROWSER_MESSAGE, MAX_NATIVE_SCANS } from "../src/lib/csv-limits.js";
 
 const execute = promisify(execFile);
 const allowedHosts = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/;
@@ -37,6 +37,13 @@ interface Workspace {
   header: string;
   fingerprint: string;
 }
+interface ImportFile {
+  id: string;
+  path: string;
+  fingerprint: string;
+  fileBytes: number;
+  fileKey: string;
+}
 interface Session extends Workspace {
   width: number;
   csv: boolean;
@@ -56,9 +63,19 @@ function json(res: ServerResponse, code: number, value: object) {
 }
 class InputError extends Error {}
 
-async function fileVersion(path: string) {
-  const file = await stat(path);
+function importFileKey(path: string, info: Stats) {
+  const identity = info.ino > 0 && Number.isSafeInteger(info.ino)
+    ? `inode:${info.dev}:${info.ino}`
+    : "path:" + (process.platform === "win32" ? path.toLowerCase() : path);
+  return createHash("sha256").update(identity).digest("hex");
+}
+
+function fileFingerprint(file: Stats) {
   return [file.dev, file.ino, file.size, file.mtimeMs].join(":");
+}
+
+async function fileVersion(path: string) {
+  return fileFingerprint(await stat(path));
 }
 
 async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -232,6 +249,50 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
       const workspaceFile = join(workspaceDir, "current.json");
       let selected: Session | undefined;
       let chooserOpen = false;
+      const importFiles = new Map<string, ImportFile>();
+
+      async function projectPath(path: unknown) {
+        if (typeof path !== "string" || isAbsolute(path)) throw new InputError("Ожидается путь в проекте.");
+        const root = await realpath(server.config.root);
+        const actual = await realpath(resolve(root, path)).catch(() => { throw new InputError("Файл в проекте не найден."); });
+        const local = relative(root, actual);
+        if (!local || local === ".." || local.startsWith(".." + sep) || isAbsolute(local)) {
+          throw new InputError("Файл должен находиться внутри проекта.");
+        }
+        return actual;
+      }
+
+      async function registerImport(path: string) {
+        const actual = await realpath(path);
+        if (isNativeWorkspacePath(server.config.root, actual)) throw new InputError("Служебная папка SIFT.");
+        const extension = extname(actual).toLowerCase();
+        if (![".csv", ".xlsx", ".xls"].includes(extension)) throw new InputError("Выберите CSV, XLSX или XLS.");
+        const info = await stat(actual);
+        if (!info.isFile()) throw new InputError("Выберите файл.");
+        const fingerprint = fileFingerprint(info);
+        const fileKey = importFileKey(actual, info);
+        const existing = [...importFiles.values()].find(file => file.path === actual && file.fingerprint === fingerprint);
+        const entry = existing ?? { id: randomUUID(), path: actual, fingerprint, fileBytes: info.size, fileKey };
+        importFiles.set(entry.id, entry);
+        return { id: entry.id, name: basename(actual), fileBytes: info.size, fileKey };
+      }
+
+      async function checkedImport(id: unknown) {
+        let file = typeof id === "string" ? importFiles.get(id) : undefined;
+        if (!file && selected?.csv && selected.id === id) {
+          const { path, fingerprint, id: selectedId } = selected;
+          const info = await stat(path).catch(() => undefined);
+          if (info) {
+            file = { id: selectedId, path, fingerprint, fileBytes: info.size, fileKey: importFileKey(path, info) };
+            importFiles.set(file.id, file);
+          }
+        }
+        if (!file) throw new InputError("Источник недоступен. Выберите файл заново.");
+        if (file.fingerprint !== await fileVersion(file.path).catch(() => "")) {
+          throw new InputError("Исходный файл изменился или был перемещён. Выберите его заново.");
+        }
+        return file;
+      }
 
       function launch(session: Session, id: string, args: string[], card?: string, restart = false) {
         const checkpointPath = card ? join(workspaceDir, card + ".state") : undefined;
@@ -318,6 +379,60 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
             return json(res, 200, { available });
           }
 
+          if (req.method === "POST" && url.pathname === "/import-picker") {
+            await readBody(req);
+            if (chooserOpen) return json(res, 409, { message: "Диалог выбора уже открыт." });
+            chooserOpen = true;
+            const chooser = new AbortController();
+            res.once("close", () => { if (!res.writableEnded) chooser.abort(); });
+            try {
+              const answer = await execute(executable, ["pick-many"], {
+                windowsHide: true, maxBuffer: 1024 ** 2, timeout: 300_000, signal: chooser.signal,
+              });
+              const { paths } = JSON.parse(answer.stdout) as { paths: string[] };
+              const files = [];
+              const errors = [];
+              for (const path of paths) {
+                try {
+                  files.push(await registerImport(path));
+                } catch (error) {
+                  errors.push({ name: basename(path), message: error instanceof InputError ? error.message : "Файл недоступен." });
+                }
+              }
+              return json(res, 200, { files, errors });
+            } finally {
+              chooserOpen = false;
+            }
+          }
+
+          if (req.method === "POST" && url.pathname === "/import-project") {
+            const data = await readBody(req);
+            return json(res, 200, await registerImport(await projectPath(data.path)));
+          }
+
+          if (req.method === "POST" && url.pathname === "/import-preview") {
+            const data = await readBody(req);
+            const file = await checkedImport(data.id);
+            if (extname(file.path).toLowerCase() !== ".csv" || typeof data.header !== "boolean"
+                || typeof data.delimiter !== "string" || !delimiters.has(data.delimiter)) {
+              throw new InputError("Проверьте настройки CSV.");
+            }
+            const inspected = await execute(executable, ["inspect", file.path, data.delimiter, data.header ? "1" : "0"],
+              { windowsHide: true, maxBuffer: 16 * 1024 ** 2, timeout: 15_000 });
+            await checkedImport(file.id);
+            return json(res, 200, { ...JSON.parse(inspected.stdout), id: file.id, name: basename(file.path), fileKey: file.fileKey });
+          }
+
+          if (req.method === "GET" && url.pathname === "/import-read") {
+            const file = await checkedImport(url.searchParams.get("id"));
+            if (extname(file.path).toLowerCase() === ".csv" && file.fileBytes > BROWSER_CSV_MAX_BYTES) {
+              return json(res, 413, { message: LARGE_CSV_BROWSER_MESSAGE });
+            }
+            res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": file.fileBytes, "Cache-Control": "no-store" });
+            await pipeline(createReadStream(file.path), res);
+            return;
+          }
+
           if (req.method === "GET" && url.pathname === "/file") {
             const session = selected;
             if (!session || session.id !== url.searchParams.get("id")) {
@@ -327,15 +442,15 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
             if (session.fingerprint !== await fileVersion(session.path)) {
               return json(res, 409, { message: "Файл изменился. Выберите его заново." });
             }
-            if (session.csv && info.size > 16 * 1024 ** 2) {
-              return json(res, 413, { message: "CSV слишком велик для браузерного расчёта." });
+            if (session.csv && info.size > BROWSER_CSV_MAX_BYTES) {
+              return json(res, 413, { message: LARGE_CSV_BROWSER_MESSAGE });
             }
             res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": info.size, "Cache-Control": "no-store" });
             await pipeline(createReadStream(session.path), res);
             return;
           }
 
-          if (req.method === "POST" && ["/pick", "/project", "/repreview", "/restore"].includes(url.pathname)) {
+          if (req.method === "POST" && ["/pick", "/project", "/repreview", "/restore", "/activate-import"].includes(url.pathname)) {
             const data = await readBody(req);
             const restoring = url.pathname === "/restore";
             const delimiter = data.delimiter;
@@ -365,13 +480,9 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
                   throw new InputError("Исходный CSV изменён, перемещён или удалён. Откройте файл заново.");
                 }
               } else if (url.pathname === "/project") {
-                if (typeof data.path !== "string" || isAbsolute(data.path)) throw new InputError("Ожидается путь в проекте.");
-                const root = await realpath(server.config.root);
-                path = await realpath(resolve(root, data.path)).catch(() => { throw new InputError("Файл в проекте не найден."); });
-                const local = relative(root, path);
-                if (!local || local === ".." || local.startsWith(".." + sep) || isAbsolute(local)) {
-                  throw new InputError("Файл должен находиться внутри проекта.");
-                }
+                path = await projectPath(data.path);
+              } else if (url.pathname === "/activate-import") {
+                path = (await checkedImport(data.id)).path;
               } else if (url.pathname === "/repreview") {
                 if (!selected?.csv || selected.id !== data.id) throw new InputError("Выберите CSV заново.");
                 path = selected.path;
@@ -383,15 +494,16 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
               const extension = extname(path).toLowerCase();
               const csv = extension === ".csv";
               if (!csv && extension !== ".xlsx" && extension !== ".xls") throw new InputError("Выберите CSV, XLSX или XLS.");
-              if (!(await stat(path)).isFile()) throw new InputError("Выберите файл.");
+              const fileInfo = await stat(path);
+              if (!fileInfo.isFile()) throw new InputError("Выберите файл.");
               if (!csv) {
                 closeSession();
                 selected = { id: randomUUID(), path, delimiter, header: "", width: 0,
-                  fingerprint: await fileVersion(path), csv: false, scans: new Map(), clients: new Map(), paused: false };
+                  fingerprint: fileFingerprint(fileInfo), csv: false, scans: new Map(), clients: new Map(), paused: false };
                 return json(res, 200, { id: selected.id, name: basename(path), workbook: true });
               }
               const header = saved?.header ?? (data.header ? "1" : "0");
-              const fingerprint = await fileVersion(path);
+              const fingerprint = fileFingerprint(fileInfo);
               const inspected = await execute(executable, ["inspect", path, saved?.delimiter ?? delimiter, header],
                 { windowsHide: true, maxBuffer: 16 * 1024 * 1024, timeout: 15_000, signal: chooser.signal });
               const preview = JSON.parse(inspected.stdout);
@@ -419,7 +531,9 @@ export function nativeStream(selectCsv = pickCsv, storageDir = nativeWorkspaceDi
               selected = { ...workspace, width: preview.headers.length, csv: true,
                 rowBytes: estimateRowBytes(preview.rows),
                 scans: new Map(), clients: new Map(), paused: false };
-              return json(res, 200, { ...preview, id: selected.id, name: basename(path) });
+              const fileKey = importFileKey(path, fileInfo);
+              importFiles.set(selected.id, { id: selected.id, path, fingerprint, fileBytes: preview.fileBytes, fileKey });
+              return json(res, 200, { ...preview, id: selected.id, name: basename(path), fileKey });
             } finally {
               chooserOpen = false;
             }

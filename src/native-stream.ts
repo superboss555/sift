@@ -2,10 +2,7 @@ import "./native-stream.css";
 import { formatBytes } from "./lib/memory.js";
 import type { PowerFallback } from "../server/native-power.js";
 
-export interface NativePreview {
-  id: string;
-  name: string;
-  fileBytes: number;
+export interface NativePreview extends NativeImportFile {
   headers: string[];
   rows: string[][];
   delimiter: string;
@@ -92,13 +89,38 @@ async function post<T>(path: string, body: object, keepalive = false): Promise<T
   return data;
 }
 
-export async function selectNative(source: "project" | "pick" | "repreview" | "restore", options: {
+export async function selectNative(source: "project" | "pick" | "repreview" | "restore" | "activate-import", options: {
   delimiter: string; header: boolean; path?: string; id?: string;
 }) {
   await Promise.allSettled(closing);
   const selection = await post<Selection>(source, { ...options, delimiter: options.delimiter === "\t" ? "tab" : options.delimiter });
   void refreshPowerProfile();
   return selection;
+}
+
+export interface NativeImportFile {
+  id: string;
+  name: string;
+  fileBytes: number;
+  fileKey?: string;
+}
+
+export function pickImportFiles() {
+  return post<{ files: NativeImportFile[]; errors: { name: string; message: string }[] }>("import-picker", {});
+}
+
+export function registerProjectImport(path: string) {
+  return post<NativeImportFile>("import-project", { path });
+}
+
+export function inspectImportCsv(source: NativeImportFile, header: boolean, delimiter: string) {
+  return post<NativePreview>("import-preview", { id: source.id, header, delimiter: delimiter === "\t" ? "tab" : delimiter });
+}
+
+export async function readImportFile(source: NativeImportFile) {
+  const res = await fetch(base + "/import-read?id=" + encodeURIComponent(source.id));
+  if (!res.ok) throw new Error((await res.json()).message);
+  return new File([await res.blob()], source.name);
 }
 
 export async function loadSelectedFile(selected: { id: string; name: string }) {

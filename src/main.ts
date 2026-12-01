@@ -1,9 +1,11 @@
 import "./styles.css";
 import "./monitor.js";
 import {
-  nativeAvailable, selectNative, loadSelectedFile, scheduleNative, cancelNativeCard,
+  selectNative, scheduleNative, cancelNativeCard,
   stopNative, showNativeToolbar, type NativePreview, type NativeSnapshot, type ChartRequest,
 } from "./native-stream.js";
+import { ImportWorkspace, nativeData, type PreparedSelection } from "./import-ui.js";
+import { withOutputColumnNames, withUniqueHeaders } from "./lib/prepare-data.js";
 import {
   BusinessChartRenderer,
   BusinessData,
@@ -17,18 +19,15 @@ import { accumulatePie, pieGroupNames, pieSeries, PieChartRenderer, type PieData
 
 import {
   loadFile,
-  inferColumnTypes,
   orderOrdinalValues,
   type ParsedData,
   type ColumnType,
 } from "./lib/loader.js";
-import { collectMemoryStats, formatBytes } from "./lib/memory.js";
-import { BROWSER_CSV_MAX_BYTES, LARGE_CSV_BROWSER_MESSAGE, MAX_NATIVE_SCANS } from "./lib/csv-limits.js";
+import { MAX_NATIVE_SCANS } from "./lib/csv-limits.js";
 import {
-  saveSession,
+  savePreparedSession,
   saveNativeSession,
   loadSession,
-  clearSession,
   sessionToFile,
 } from "./lib/storage.js";
 
@@ -77,84 +76,14 @@ import {
 } from "./lib/viz-storage.js";
 
 // ============================================================
-// УТИЛИТЫ И ВАЛИДАЦИЯ
-// ============================================================
-
-const ALLOWED_EXTENSIONS = ["csv", "xlsx", "xls"] as const;
-
-function getExtension(filename: string): string {
-  return filename.toLowerCase().split(".").pop() ?? "";
-}
-
-function isAllowedFile(file: File): boolean {
-  return (ALLOWED_EXTENSIONS as readonly string[]).includes(
-    getExtension(file.name),
-  );
-}
-
-function showError(message: string) {
-  errorDiv.textContent = message;
-  errorDiv.style.display = "block";
-  window.setTimeout(() => {
-    errorDiv.style.display = "none";
-  }, 5000);
-}
-
-function rejectAnimation() {
-  dropZone.classList.add("reject");
-  window.setTimeout(() => dropZone.classList.remove("reject"), 500);
-}
-
-// ============================================================
 // DOM-ЭЛЕМЕНТЫ
 // ============================================================
-
-const dropZone = document.getElementById("drop-zone") as HTMLDivElement;
-const fileInput = document.getElementById("file-input") as HTMLInputElement;
-const hasHeadersCheckbox = document.getElementById(
-  "has-headers",
-) as HTMLInputElement;
-const resultDiv = document.getElementById("result") as HTMLDivElement;
-const errorDiv = document.getElementById("error") as HTMLDivElement;
-const currentFileBar = document.getElementById(
-  "current-file-bar",
-) as HTMLDivElement;
-const currentFileNameEl = document.getElementById(
-  "current-file-name",
-) as HTMLSpanElement;
-const newFileBtn = document.getElementById("new-file-btn") as HTMLButtonElement;
-const headerModal = document.getElementById(
-  "header-mode-modal",
-) as HTMLDivElement;
-const modalDrop = document.getElementById("modal-drop") as HTMLButtonElement;
-const modalKeep = document.getElementById("modal-keep") as HTMLButtonElement;
-const modalCancel = document.getElementById(
-  "modal-cancel",
-) as HTMLButtonElement;
-const promoteModal = document.getElementById(
-  "promote-headers-modal",
-) as HTMLDivElement;
-const promoteConfirm = document.getElementById(
-  "promote-confirm",
-) as HTMLButtonElement;
-const promoteCancel = document.getElementById(
-  "promote-cancel",
-) as HTMLButtonElement;
-const delimiterLabel = document.getElementById(
-  "delimiter-label",
-) as HTMLLabelElement;
-const delimiterSelect = document.getElementById(
-  "delimiter-select",
-) as HTMLSelectElement;
-const delimiterDetected = document.getElementById(
-  "delimiter-detected",
-) as HTMLSpanElement;
 
 const pageUpload = document.getElementById("page-upload") as HTMLDivElement;
 const pageVisualize = document.getElementById(
   "page-visualize",
 ) as HTMLDivElement;
-const nextBtn = document.getElementById("next-btn") as HTMLButtonElement;
+const pagePrepare = document.getElementById("page-prepare")!;
 const backBtn = document.getElementById("back-btn") as HTMLButtonElement;
 const vizFileName = document.getElementById("viz-file-name") as HTMLSpanElement;
 const togglePanelsBtn = document.getElementById(
@@ -278,6 +207,33 @@ for (const icon of document.querySelectorAll<HTMLButtonElement>(".system-setting
   });
 }
 
+let activeImportHelp: HTMLElement | undefined;
+function closeImportHelp() {
+  if (!activeImportHelp) return;
+  activeImportHelp = undefined;
+  hideInfoTooltip();
+}
+
+for (const eventName of ["pointerover", "focusin", "click"]) {
+  document.addEventListener(eventName, event => {
+    const button = event.target instanceof Element ? event.target.closest<HTMLElement>(".import-help") : null;
+    if (button) {
+      activeImportHelp = button;
+      showInfoTooltip(button);
+    } else if (eventName === "click") closeImportHelp();
+  });
+}
+for (const eventName of ["pointerout", "focusout"]) {
+  document.addEventListener(eventName, event => {
+    if (event.target === activeImportHelp) closeImportHelp();
+  });
+}
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") closeImportHelp();
+});
+window.addEventListener("scroll", closeImportHelp, { capture: true, passive: true });
+window.addEventListener("resize", closeImportHelp);
+
 // ============================================================
 // СОСТОЯНИЕ ПРИЛОЖЕНИЯ
 // ============================================================
@@ -342,273 +298,69 @@ const COLUMN_TYPE_ORDER: ColumnType["type"][] = [
 // ============================================================
 
 let nativePreview: NativePreview | undefined;
-let openingNative = false;
+let nativeColumns: Set<number> | undefined;
+let preparedKey: string | undefined;
 const statusLineEl = document.getElementById("status-line")!;
 const nativeRedraw = new Map<string, { redraw(): void; stop(): void }>();
 
-async function openNative(source: "project" | "pick" | "repreview", path?: string) {
-  if (openingNative) return;
-  openingNative = true;
-  errorDiv.style.display = "none";
-  statusLineEl.textContent = "Читаем предпросмотр…";
-  try {
-    const selected = await selectNative(source, {
-      header: hasHeadersCheckbox.checked, delimiter: delimiterSelect.value, path, id: nativePreview?.id,
-    });
-    if ("cancelled" in selected) {
-      statusLineEl.textContent = "";
-      return;
-    }
-    if ("workbook" in selected) {
-      await handleFile(await loadSelectedFile(selected));
-      return;
-    }
-    const layout = !currentData ? await loadVizState() : null;
-    const recoverLayout = layout && !layout.workspaceId && layout.fileName === selected.name;
-    await saveNativeSession(selected.id, selected.name, selected.fileBytes, hasHeadersCheckbox.checked, delimiterSelect.value);
-    if (!recoverLayout) await clearVizState();
-    resetVizOptions();
-    useNativePreview(selected);
-    if (recoverLayout) reopenWorkspace(layout);
-  } catch (error) {
-    statusLineEl.textContent = "";
-    showError("Не удалось открыть файл: " + (error as Error).message);
-  } finally {
-    openingNative = false;
-  }
-}
-
-function useNativePreview(selected: NativePreview) {
-    nativePreview = selected;
-    vizScreenInitialized = false;
-    currentFileName = selected.name;
-    currentData = {
-      headers: selected.headers, rows: selected.rows, columnTypes: inferColumnTypes(selected.headers, selected.rows),
-      rowCount: selected.rows.length, columnCount: selected.headers.length, fileName: selected.name,
-      hasHeaders: hasHeadersCheckbox.checked, detectedHeaders: hasHeadersCheckbox.checked, dropFirstRow: false,
-      delimiter: selected.delimiter, delimiterAuto: delimiterSelect.value === "auto", sourceFormat: "csv",
-    };
-    dropZone.style.display = "none";
-    loadFromProjectBtn.style.display = "none";
-    currentFileBar.style.display = "flex";
-    currentFileNameEl.textContent = selected.name;
-    delimiterLabel.classList.remove("hidden");
-    delimiterDetected.textContent = visualizeDelimiter(selected.delimiter);
-    renderResult(currentData, new File([], selected.name), selected.fileBytes);
-    nextBtn.style.display = "inline-flex";
-}
-
-dropZone.addEventListener("click", async event => {
-  if (event.target === fileInput) return;
-  if (await nativeAvailable) { stopNative(); await openNative("pick"); }
-  else fileInput.click();
-});
-
-fileInput.addEventListener("change", () => {
-  if (fileInput.files?.length) handleFile(fileInput.files[0]);
-});
-
-dropZone.addEventListener("dragover", (e) => {
-  e.preventDefault();
-  dropZone.classList.add("dragover");
-});
-dropZone.addEventListener("dragleave", () =>
-  dropZone.classList.remove("dragover"),
-);
-dropZone.addEventListener("drop", (e) => {
-  e.preventDefault();
-  dropZone.classList.remove("dragover");
-
-  if (e.dataTransfer?.files?.length) {
-    handleFile(e.dataTransfer.files[0]);
-    return;
-  }
-
-  showError(
-    "Chrome блокирует drag из панели VS Code. Используйте кнопку «Открыть датасет из проекта» выше или перетащите файл из проводника Windows.",
-  );
-});
-
-document.addEventListener("paste", (e) => {
-  if (dropZone.style.display === "none") return;
-
-  const items = e.clipboardData?.items;
-  if (!items) return;
-
-  let foundFile: File | null = null;
-  for (const item of items) {
-    if (item.kind === "file") {
-      const file = item.getAsFile();
-      if (file) {
-        foundFile = file;
-        break;
+async function applyPreparedImport(result: PreparedSelection) {
+  const namesChanged = preparedKey === result.key && currentData?.headers.some((header, index) => header !== result.data.headers[index]);
+  if (preparedKey !== result.key) {
+    const previous = !currentData && result.native?.columns.length === result.data.columnCount ? await loadVizState() : null;
+    const legacyLayout = previous?.fileName === result.data.fileName && !previous.workspaceId ? previous : null;
+    let nextNative: NativePreview | undefined;
+    if (result.native) {
+      const { id, active, header, delimiter, columns } = result.native;
+      if (active && nativePreview?.id === id) nextNative = nativePreview;
+      else {
+        stopNative();
+        const selected = await selectNative("activate-import", { id, header, delimiter });
+        if ("cancelled" in selected || "workbook" in selected) throw new Error("CSV недоступен.");
+        nextNative = selected;
       }
-    }
-  }
-
-  if (foundFile) {
-    e.preventDefault();
-    handleFile(foundFile);
-    return;
-  }
-
-  const text = e.clipboardData?.getData("text/plain");
-  if (text && text.trim().length > 0) {
-    e.preventDefault();
-    showError(
-      "Вставка текста не поддерживается. Скопируйте файл (.csv, .xlsx, .xls) в проводнике и вставьте через Ctrl+V.",
-    );
-    rejectAnimation();
-  }
-});
-
-newFileBtn.addEventListener("click", async () => {
-  stopNative();
-  nativePreview = undefined;
-  showNativeToolbar(false);
-  await clearSession();
-  await clearVizState();
-  resetVizOptions();
-  vizScreenInitialized = false;
-
-  // Сортировку колонок НЕ сбрасываем: это пользовательское
-  // предпочтение, оно живёт в localStorage и переносится между файлами.
-
-  currentFileBar.style.display = "none";
-  dropZone.style.display = "";
-  loadFromProjectBtn.style.display = "";
-  resultDiv.innerHTML = "";
-  fileInput.value = "";
-  delimiterSelect.value = "auto";
-  delimiterDetected.textContent = "";
-
-  nextBtn.style.display = "none";
-  currentData = null;
-  currentFileName = "";
-});
-
-hasHeadersCheckbox.addEventListener("change", async () => {
-  if (nativePreview) { stopNative(); await openNative("repreview"); return; }
-  const session = await loadSession();
-  if (!session) return;
-
-  const file = sessionToFile(session);
-  const nowChecked = hasHeadersCheckbox.checked;
-
-  if (nowChecked) {
-    const mode = await askPromoteToHeaders();
-    if (mode === "cancel") {
-      hasHeadersCheckbox.checked = false;
-      return;
-    }
-    await handleFile(file, true, false);
-  } else {
-    const mode = await askHeaderMode();
-    if (mode === "cancel") {
-      hasHeadersCheckbox.checked = true;
-      return;
-    }
-    await handleFile(file, false, mode === "drop");
-  }
-});
-
-delimiterSelect.addEventListener("change", async () => {
-  if (nativePreview) { stopNative(); await openNative("repreview"); return; }
-  const session = await loadSession();
-  if (!session) return;
-
-  const file = sessionToFile(session);
-  await handleFile(
-    file,
-    hasHeadersCheckbox.checked,
-    session.dropFirstRow,
-    delimiterSelect.value,
-  );
-});
-
-async function handleFile(
-  file: File,
-  overrideHeaders?: boolean,
-  dropFirstRow: boolean = false,
-  overrideDelimiter?: string,
-) {
-  if (!isAllowedFile(file)) {
-    const ext = getExtension(file.name) || "(без расширения)";
-    showError(
-      `Формат «${ext}» не поддерживается. Разрешены: ${ALLOWED_EXTENSIONS.map((e) => "." + e).join(", ")}`,
-    );
-    rejectAnimation();
-    return;
-  }
-
-  if (getExtension(file.name) === "csv" && file.size > BROWSER_CSV_MAX_BYTES) {
-    showError(LARGE_CSV_BROWSER_MESSAGE);
-    return;
-  }
-
-  errorDiv.style.display = "none";
-
-  const isFirstLoad = resultDiv.innerHTML.trim() === "";
-  if (isFirstLoad) {
-    resultDiv.innerHTML =
-      '<p style="padding: 20px; color: #666;">Загрузка и парсинг…</p>';
-  } else {
-    resultDiv.classList.add("loading");
-  }
-
-  try {
-    const delimiter = overrideDelimiter ?? (delimiterSelect.value as string);
-
-    const data = await loadFile(file, {
-      hasHeaders: overrideHeaders,
-      dropFirstRow,
-      delimiter,
-    });
-
-    hasHeadersCheckbox.checked = data.hasHeaders;
-
-    if (data.sourceFormat === "csv") {
-      delimiterLabel.classList.remove("hidden");
-      delimiterSelect.value = data.delimiterAuto ? "auto" : data.delimiter;
-      if (data.delimiterAuto && data.delimiter) {
-        delimiterDetected.textContent = `→ "${visualizeDelimiter(data.delimiter)}"`;
-      } else {
-        delimiterDetected.textContent = "";
-      }
+      await saveNativeSession(nextNative.id, nextNative.name, nextNative.fileBytes, header, delimiter, result.key, columns, result.columnNames);
     } else {
-      delimiterLabel.classList.add("hidden");
-      delimiterDetected.textContent = "";
+      await savePreparedSession(result.data, result.key, result.fileIdentity);
     }
-
-    await saveSession(
-      file,
-      data.hasHeaders,
-      data.dropFirstRow,
-      delimiterSelect.value,
-    );
-
-    dropZone.style.display = "none";
-    loadFromProjectBtn.style.display = "none";
-    currentFileBar.style.display = "flex";
-    currentFileNameEl.textContent = file.name;
-
-    if (nativePreview) {
-      stopNative();
-      resetVizOptions();
-      vizScreenInitialized = false;
-      nativePreview = undefined;
+    stopNative();
+    if (!legacyLayout) await clearVizState();
+    currentData = result.data;
+    currentFileName = result.data.fileName;
+    preparedKey = result.key;
+    nativePreview = nextNative;
+    nativeColumns = result.native ? new Set(result.native.columns) : undefined;
+    vizScreenInitialized = false;
+    if (legacyLayout) {
+      reopenWorkspace({ ...legacyLayout, workspaceOpen: true });
+      return;
     }
-    showNativeToolbar(false);
-    renderResult(data, file);
-
-    currentData = data;
-    currentFileName = file.name;
-    nextBtn.style.display = "inline-flex";
-  } catch (err) {
-    showError(`Ошибка: ${(err as Error).message}`);
-    if (isFirstLoad) resultDiv.innerHTML = "";
-  } finally {
-    resultDiv.classList.remove("loading");
+  } else if (namesChanged) {
+    if (result.native && nativePreview) {
+      const { header, delimiter, columns } = result.native;
+      await saveNativeSession(nativePreview.id, nativePreview.name, nativePreview.fileBytes, header, delimiter, result.key, columns, result.columnNames);
+    } else {
+      await savePreparedSession(result.data, result.key, result.fileIdentity);
+    }
+    currentData = result.data;
+  }
+  openVisualization();
+  if (namesChanged) {
+    for (const sheet of sheets) {
+      for (const card of sheet.cards) {
+        let updated = false;
+        for (const slot of card.settings.slots) {
+          if (!slot) continue;
+          const name = result.data.headers[slot.columnIndex];
+          if (name === undefined || name === slot.name) continue;
+          if (slot.legendText === slot.name) slot.legendText = name;
+          slot.name = name;
+          updated = true;
+        }
+        if (updated) redrawActive(card);
+      }
+    }
+    if (activeCardId && settingsPanel.classList.contains("open")) renderSettingsContent(activeCardId);
+    scheduleSaveVizState();
   }
 }
 
@@ -627,13 +379,28 @@ interface BrowserResponse {
 }
 
 let browserCurrentPath = "";
+let browserNavigation = 0;
+const browserSelected = new Map<string, { path: string; name: string }>();
+const browserConfirm = document.getElementById("dataset-import-confirm") as HTMLButtonElement;
+
+function updateBrowserConfirm() {
+  browserConfirm.disabled = browserSelected.size === 0;
+  browserConfirm.textContent = browserSelected.size ? "Добавить выбранные (" + browserSelected.size + ")" : "Добавить выбранные";
+}
 
 loadFromProjectBtn.addEventListener("click", () => {
+  browserSelected.clear();
+  updateBrowserConfirm();
   void navigateBrowser("public/datasets");
   openDatasetModal();
 });
 
 datasetModalCancel.addEventListener("click", closeDatasetModal);
+browserConfirm.addEventListener("click", () => {
+  const selected = [...browserSelected.values()];
+  closeDatasetModal();
+  void imports.addProject(selected);
+});
 
 datasetBrowserUp.addEventListener("click", () => {
   if (!browserCurrentPath) return;
@@ -642,6 +409,7 @@ datasetBrowserUp.addEventListener("click", () => {
 });
 
 async function navigateBrowser(dir: string) {
+  const navigation = ++browserNavigation;
   datasetModalList.innerHTML = `<div class="dataset-modal-empty">Загрузка…</div>`;
   datasetBrowserPath.textContent = "/" + dir;
   datasetBrowserUp.disabled = dir === "";
@@ -652,6 +420,7 @@ async function navigateBrowser(dir: string) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     data = (await res.json()) as BrowserResponse;
   } catch (err) {
+    if (navigation !== browserNavigation) return;
     datasetModalList.innerHTML = `
       <div class="dataset-modal-empty">
         Не удалось открыть папку: ${escapeHtml((err as Error).message)}
@@ -659,6 +428,7 @@ async function navigateBrowser(dir: string) {
     return;
   }
 
+  if (navigation !== browserNavigation) return;
   browserCurrentPath = data.path;
 
   if (data.items.length === 0) {
@@ -680,55 +450,32 @@ async function navigateBrowser(dir: string) {
       }
       const ok = allowedExt.test(it.name);
       return `
-        <div class="dataset-modal-item file ${ok ? "" : "disabled"}"
+        <label class="dataset-modal-item file ${ok ? "" : "disabled"}"
              data-type="file"
              data-path="${escapeHtml(it.path)}"
              data-name="${escapeHtml(it.name)}"
              ${ok ? "" : 'title="Формат не поддерживается"'}>
+          <input type="checkbox" ${ok ? "" : "disabled"} ${browserSelected.has(it.path) ? "checked" : ""}>
           <span class="dataset-modal-name">${escapeHtml(it.name)}</span>
-        </div>`;
+        </label>`;
     })
     .join("");
 
   datasetModalList
     .querySelectorAll<HTMLElement>(".dataset-modal-item")
     .forEach((el) => {
-      el.addEventListener("click", () => {
-        const type = el.getAttribute("data-type");
-        const p = el.getAttribute("data-path") ?? "";
-
-        if (type === "dir") {
-          void navigateBrowser(p);
-          return;
-        }
-        if (el.classList.contains("disabled")) return;
-
-        const name =
-          el.getAttribute("data-name") ?? p.split("/").pop() ?? "file";
-        void loadFileFromProject(p, name);
+      const path = el.dataset.path!;
+      if (el.dataset.type === "dir") {
+        el.addEventListener("click", () => void navigateBrowser(path));
+        return;
+      }
+      const checkbox = el.querySelector<HTMLInputElement>("input")!;
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) browserSelected.set(path, { path, name: el.dataset.name! });
+        else browserSelected.delete(path);
+        updateBrowserConfirm();
       });
     });
-}
-
-async function loadFileFromProject(path: string, name: string) {
-  closeDatasetModal();
-  if (name.toLowerCase().endsWith(".csv") && await nativeAvailable) {
-    stopNative();
-    await openNative("project", path);
-    return;
-  }
-  try {
-    const res = await fetch(`/api/read-file?path=${encodeURIComponent(path)}`);
-    if (res.status === 413) throw new Error(await res.text());
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const blob = await res.blob();
-    const file = new File([blob], name, {
-      type: blob.type || "application/octet-stream",
-    });
-    await handleFile(file);
-  } catch (err) {
-    showError(`Не удалось открыть ${name}: ${(err as Error).message}`);
-  }
 }
 
 function openDatasetModal() {
@@ -748,126 +495,52 @@ function closeDatasetModal() {
 // ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 // ============================================================
 
-function visualizeDelimiter(d: string): string {
-  if (d === "\t") return "\\t";
-  if (d === ",") return ",";
-  if (d === ";") return ";";
-  if (d === "|") return "|";
-  return d;
-}
-
-function askHeaderMode(): Promise<"drop" | "keep" | "cancel"> {
-  return new Promise((resolve) => {
-    const scrollbarWidth =
-      window.innerWidth - document.documentElement.clientWidth;
-    document.body.style.setProperty("--scrollbar-width", `${scrollbarWidth}px`);
-
-    const savedScrollY = window.scrollY;
-
-    document.body.classList.add("modal-open");
-    headerModal.classList.add("open");
-
-    const cleanup = () => {
-      headerModal.classList.remove("open");
-      document.body.classList.remove("modal-open");
-      window.scrollTo({
-        top: savedScrollY,
-        behavior: "instant" as ScrollBehavior,
-      });
-      modalDrop.removeEventListener("click", onDrop);
-      modalKeep.removeEventListener("click", onKeep);
-      modalCancel.removeEventListener("click", onCancel);
-    };
-
-    const onDrop = () => {
-      cleanup();
-      resolve("drop");
-    };
-    const onKeep = () => {
-      cleanup();
-      resolve("keep");
-    };
-    const onCancel = () => {
-      cleanup();
-      resolve("cancel");
-    };
-
-    modalDrop.addEventListener("click", onDrop);
-    modalKeep.addEventListener("click", onKeep);
-    modalCancel.addEventListener("click", onCancel);
-  });
-}
-
-function askPromoteToHeaders(): Promise<"promote" | "cancel"> {
-  return new Promise((resolve) => {
-    const scrollbarWidth =
-      window.innerWidth - document.documentElement.clientWidth;
-    document.body.style.setProperty("--scrollbar-width", `${scrollbarWidth}px`);
-    const savedScrollY = window.scrollY;
-
-    document.body.classList.add("modal-open");
-    promoteModal.classList.add("open");
-
-    const cleanup = () => {
-      promoteModal.classList.remove("open");
-      document.body.classList.remove("modal-open");
-      window.scrollTo({
-        top: savedScrollY,
-        behavior: "instant" as ScrollBehavior,
-      });
-      promoteConfirm.removeEventListener("click", onConfirm);
-      promoteCancel.removeEventListener("click", onCancel);
-    };
-
-    const onConfirm = () => {
-      cleanup();
-      resolve("promote");
-    };
-    const onCancel = () => {
-      cleanup();
-      resolve("cancel");
-    };
-
-    promoteConfirm.addEventListener("click", onConfirm);
-    promoteCancel.addEventListener("click", onCancel);
-  });
-}
-
 async function restoreSession() {
+  let restorationHint = "";
   try {
     const session = await loadSession();
     if (!session) {
-      const previous = await loadVizState();
-      if (previous?.cards.length && !previous.workspaceId) {
-        statusLineEl.textContent = `Чтобы восстановить рабочее поле, откройте прежний файл «${previous.fileName}».`;
+      const last = await loadVizState();
+      if (last?.cards.length && !last.workspaceId) {
+        restorationHint = "Чтобы восстановить рабочее поле, откройте прежний файл «" + last.fileName + "».";
       }
       return;
     }
-
-    hasHeadersCheckbox.checked = session.hasHeaders;
-    delimiterSelect.value = session.delimiter || "auto";
-
+    statusLineEl.textContent = "Восстанавливаем рабочее поле…";
     const vizState = await loadVizState();
-    const layout = vizState?.fileName === session.fileName && vizState.workspaceId === session.nativeId ? vizState : null;
+    const workspaceId = session.nativeId ?? (session.preparedKey === "restored" ? undefined : session.preparedKey);
+    const layout = vizState?.fileName === session.fileName && vizState.workspaceId === workspaceId ? vizState : null;
+    let file: File | undefined;
+    let nativeSourceData: ParsedData | undefined;
     if (session.nativeId) {
-      statusLineEl.textContent = "Восстанавливаем рабочее поле…";
       const selected = await selectNative("restore", {
         id: session.nativeId, header: session.hasHeaders, delimiter: session.delimiter,
       });
       if ("cancelled" in selected || "workbook" in selected) throw new Error("Сохранённый CSV недоступен.");
-      useNativePreview(selected);
+      nativePreview = selected;
+      nativeColumns = session.columns ? new Set(session.columns) : undefined;
+      nativeSourceData = withUniqueHeaders(nativeData(selected, session.hasHeaders, session.delimiter));
+      currentData = withOutputColumnNames(nativeSourceData, session.columnNames);
+    } else if (session.preparedData) {
+      currentData = session.preparedData;
     } else {
-      await handleFile(sessionToFile(session), session.hasHeaders, session.dropFirstRow, session.delimiter);
+      file = sessionToFile(session);
+      currentData = await loadFile(file, { hasHeaders: session.hasHeaders, dropFirstRow: session.dropFirstRow, delimiter: session.delimiter });
     }
-    if (currentData && layout && (layout.workspaceOpen !== undefined || layout.cards.length)) reopenWorkspace(layout);
+    currentFileName = session.fileName;
+    preparedKey = session.preparedKey ?? "restored";
+    imports.restore(nativeSourceData ?? currentData, file, nativePreview, preparedKey, session.columns, session.preparedFile, session.columnNames);
+    if (layout && (layout.workspaceOpen !== undefined || layout.cards.length)) reopenWorkspace(layout);
   } catch (err) {
-    statusLineEl.textContent = "";
-    showError("Не удалось восстановить сеанс: " + (err as Error).message);
+    imports.showError("Не удалось восстановить сеанс: " + (err as Error).message);
+  } finally {
+    statusLineEl.textContent = restorationHint;
   }
 }
 
 function reopenWorkspace(layout: VizState) {
   const show = layout.workspaceOpen !== false;
+  pagePrepare.classList.remove("active");
   pageUpload.classList.toggle("active", !show);
   pageVisualize.classList.toggle("active", show);
   vizFileName.textContent = currentFileName;
@@ -878,125 +551,6 @@ function reopenWorkspace(layout: VizState) {
   updateColumnsAvailability();
   vizScreenInitialized = true;
   scheduleSaveVizState();
-}
-
-// ============================================================
-// РЕНДЕР СТРАНИЦЫ ЗАГРУЗКИ
-// ============================================================
-
-function renderResult(data: ParsedData, file: File, streamFileBytes?: number) {
-  const previewRows = data.rows.slice(0, 50);
-  const mem = collectMemoryStats(file, data);
-  const memoryRatio =
-    mem.fileSize > 0 ? (mem.parsedSize / mem.fileSize).toFixed(1) : "—";
-
-  const headersChip = data.hasHeaders
-    ? `<span class="status-chip good"><span class="chip-label">заголовки:</span> первая строка</span>`
-    : data.dropFirstRow
-      ? `<span class="status-chip warn"><span class="chip-label">заголовки:</span> первая строка удалена</span>`
-      : `<span class="status-chip warn"><span class="chip-label">заголовки:</span> первая строка в данных</span>`;
-
-  const delimiterChip =
-    data.sourceFormat === "csv"
-      ? `<span class="status-chip info"><span class="chip-label">разделитель:</span> "${visualizeDelimiter(data.delimiter)}"${data.delimiterAuto ? " (авто)" : ""}</span>`
-      : "";
-
-  const numericCount = data.columnTypes.filter(
-    (c) => c.type === "numeric",
-  ).length;
-  const typesChip = `<span class="status-chip info"><span class="chip-label">числовых колонок:</span> ${numericCount} из ${data.columnCount}</span>`;
-  const rowsChip = `<span class="status-chip info"><span class="chip-label">строк данных:</span> ${data.rowCount.toLocaleString("ru-RU")}</span>`;
-
-  const statusLine = document.getElementById("status-line") as HTMLDivElement;
-  if (statusLine) {
-    const streamChip = streamFileBytes === undefined ? rowsChip
-      : `<span class="status-chip info">Предпросмотр: ${data.rows.length} строк · ${formatBytes(streamFileBytes)}</span>`;
-    statusLine.innerHTML = headersChip + delimiterChip + typesChip + streamChip;
-  }
-
-  const html = `
-        <div class="card">
-            <h3 class="card-title">Файл</h3>
-            <div class="file-row">
-                <div class="metric">
-                    <span class="value">${data.rowCount.toLocaleString("ru-RU")}</span>
-                    <span class="label">Строк</span>
-                </div>
-                <div class="metric">
-                    <span class="value">${data.columnCount}</span>
-                    <span class="label">Колонок</span>
-                </div>
-            </div>
-        </div>
-
-        <div class="card">
-            <h3 class="card-title">Память</h3>
-            <div class="memory-row">
-                <div class="metric info">
-                    <span class="value">${formatBytes(mem.fileSize)}</span>
-                    <span class="label">Размер файла</span>
-                </div>
-                <div class="metric warn">
-                    <span class="value">${formatBytes(mem.parsedSize)}</span>
-                    <span class="label">Оценка в памяти ×${memoryRatio}</span>
-                </div>
-                <div class="metric">
-                    <span class="value">${formatBytes(mem.numericCompactSize)}</span>
-                    <span class="label">Числа в Float64Array</span>
-                </div>
-                ${
-                  mem.heapUsed > 0
-                    ? `
-                    <div class="metric">
-                        <span class="value">${formatBytes(mem.heapUsed)}</span>
-                        <span class="label">JS Heap Used</span>
-                    </div>
-                `
-                    : ""
-                }
-            </div>
-        </div>
-
-        <div class="card">
-            <h3 class="card-title">Типы колонок</h3>
-            <div class="columns">
-                ${data.columnTypes
-                  .map(
-                    (ct) => `
-                    <span class="column-badge ${ct.type}" title="Числовых значений: ${Math.round(ct.numericRatio * 100)}%">
-                        ${escapeHtml(ct.name)} · ${ct.type}
-                    </span>
-                `,
-                  )
-                  .join("")}
-            </div>
-        </div>
-
-        <div class="card">
-            <h3 class="card-title">Предпросмотр ${previewRows.length < data.rowCount ? `— первые ${previewRows.length} из ${data.rowCount}` : ""}</h3>
-            <div class="table-wrapper">
-                <table>
-                    <thead>
-                        <tr>${data.headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}</tr>
-                    </thead>
-                    <tbody>
-                        ${previewRows
-                          .map(
-                            (row) => `
-                            <tr>${row.map((cell) => `<td>${cell == null ? "" : escapeHtml(String(cell))}</td>`).join("")}</tr>
-                        `,
-                          )
-                          .join("")}
-                    </tbody>
-                </table>
-            </div>
-        </div>
-    `;
-
-  resultDiv.innerHTML = html;
-  if (streamFileBytes !== undefined) {
-    for (const card of [...resultDiv.querySelectorAll(".card")].slice(0, 2)) card.remove();
-  }
 }
 
 function escapeHtml(s: string): string {
@@ -1026,10 +580,10 @@ function formatNumberRu(x: number): string {
 // НАВИГАЦИЯ МЕЖДУ СТРАНИЦАМИ
 // ============================================================
 
-nextBtn.addEventListener("click", () => {
+function openVisualization() {
   if (!currentData) return;
-
   pageUpload.classList.remove("active");
+  pagePrepare.classList.remove("active");
   pageVisualize.classList.add("active");
 
   vizFileName.textContent = currentFileName;
@@ -1038,7 +592,7 @@ nextBtn.addEventListener("click", () => {
   renderColumnsList();
 
   if (!vizScreenInitialized) {
-    // Первый переход на страницу 2 — сбрасываем состояние и создаём лист
+    // Для новой итоговой таблицы создаём отдельное рабочее поле.
     resetVizOptions();
     vizScreenInitialized = true;
   } else {
@@ -1053,10 +607,10 @@ nextBtn.addEventListener("click", () => {
 
   scheduleSaveVizState();
   window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
-});
+}
 backBtn.addEventListener("click", () => {
   pageVisualize.classList.remove("active");
-  pageUpload.classList.add("active");
+  imports.openPrepare();
   scheduleSaveVizState();
 });
 
@@ -1075,7 +629,7 @@ function renderColumnsList() {
 
   ensureColumnsToolbar();
 
-  const sorted = sortColumnEntries(currentData.columnTypes);
+  const sorted = sortColumnEntries(currentData.columnTypes).filter(({ idx }) => !nativeColumns || nativeColumns.has(idx));
 
   columnsList.innerHTML = sorted
     .map(
@@ -1878,8 +1432,8 @@ function collectVizState(): VizState | null {
 
   return {
     fileName: currentFileName,
-    workspaceId: nativePreview?.id,
-    workspaceOpen: !pageUpload.classList.contains("active"),
+    workspaceId: nativePreview?.id ?? (preparedKey === "restored" ? undefined : preparedKey),
+    workspaceOpen: !pageUpload.classList.contains("active") && !pagePrepare.classList.contains("active"),
     savedAt: Date.now(),
     // legacy-поле для обратной совместимости
     cards: serializedSheets.flatMap((s) => s.cards),
@@ -2013,14 +1567,16 @@ function restoreVizState(state: VizState) {
       const slot = sc.settings.slots[i];
       if (!slot) continue;
       if (!currentData) continue;
-      const columnIndex = currentData.columnTypes[slot.columnIndex]?.name === slot.name
+      const sameWorkspace = state.workspaceId && state.workspaceId === (nativePreview?.id ?? preparedKey);
+      const columnIndex = (sameWorkspace || currentData.columnTypes[slot.columnIndex]?.name === slot.name ||
+        nativePreview?.headers[slot.columnIndex] === slot.name)
         ? slot.columnIndex : currentData.columnTypes.findIndex(column => column.name === slot.name);
       const ct = currentData.columnTypes[columnIndex];
-      if (!ct) continue;
+      if (!ct || (nativeColumns && !nativeColumns.has(columnIndex))) continue;
       fixedSlots[i] = {
         columnIndex,
         name: ct.name,
-        legendText: slot.legendText,
+        legendText: slot.legendText === slot.name ? ct.name : slot.legendText,
       };
     }
 
@@ -5382,7 +4938,6 @@ function runBusinessForCard(card: VizCard, mode: BusinessMode) {
   const details = document.createElement("div");
   const renderer = new BusinessChartRenderer(content, mode, details);
   const data = new BusinessData();
-  const metric = mode === "scatter" ? "Строки данных" : businessMetric(card);
 
   let processed = 0;
   let frame = 0;
@@ -5391,7 +4946,7 @@ function runBusinessForCard(card: VizCard, mode: BusinessMode) {
     const [x, y] = businessAxisNames(card, mode);
     renderer.draw(data, mode, settings, {
       axes: [settings.axisX?.trim() || x, settings.axisY?.trim() || y],
-      metric,
+      metric: mode === "scatter" ? "Строки данных" : businessMetric(card),
       precision: card.settings.precision,
       showGrid: card.settings.showGrid,
       showLegend: card.settings.showLegend,
@@ -9326,7 +8881,8 @@ window.addEventListener("sift:renderer-updated", (e) => {
 // СТАРТ
 // ============================================================
 
-restoreSession();
+const imports = new ImportWorkspace(applyPreparedImport);
+void restoreSession();
 
 // Сохраняем состояние визуализаций при закрытии вкладки.
 // IndexedDB-операции могут не успеть завершиться, но дебаунс обычно

@@ -242,18 +242,51 @@
         padding: 1px 5px;
         border-radius: 3px;
       }
+
+      .gen-tabs {
+        display: flex;
+        gap: 8px;
+        max-width: 1400px;
+        margin: 14px auto 0;
+        padding: 0 24px;
+      }
+      .gen-tab {
+        color: #334155;
+        background: white;
+        border: 1px solid #c8cfd8;
+        border-radius: 8px;
+        padding: 8px 13px;
+        font: inherit;
+        cursor: pointer;
+      }
+      .gen-tab[aria-selected="true"] {
+        color: #12487d;
+        background: #eaf4ff;
+        border-color: #78aee8;
+        font-weight: 600;
+      }
+      .gen-main[hidden] { display: none; }
+      .gen-workbook-range { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 12px; }
+      .gen-workbook-note { color: #64748b; margin: 0 0 12px; }
+      #workbook-status:empty { display: none; }
     </style>
   </head>
   <body>
     <header class="gen-header">
       <h1>SIFT · Генератор тестовых данных</h1>
-      <p class="gen-tagline">
+      <p class="gen-tagline" id="gen-sales-tagline">
         Синтетический датасет продаж — для проверки гистограмм, линейчатых,
         круговых и Box plot
       </p>
+      <p class="gen-tagline" id="gen-workbook-tagline" hidden>Excel-книги для проверки импорта и конструктора таблиц</p>
     </header>
 
-    <main class="gen-main">
+    <div class="gen-tabs" role="tablist" aria-label="Генераторы">
+      <button type="button" class="gen-tab" role="tab" id="gen-sales-tab" aria-controls="gen-sales-panel" aria-selected="true">Продажи</button>
+      <button type="button" class="gen-tab" role="tab" id="gen-workbook-tab" aria-controls="gen-workbook-panel" aria-selected="false" tabindex="-1">Книга с таблицами</button>
+    </div>
+
+    <main class="gen-main" id="gen-sales-panel" role="tabpanel" aria-labelledby="gen-sales-tab">
       <section class="gen-panel">
         <h2>Параметры</h2>
 
@@ -312,6 +345,44 @@
       </section>
     </main>
 
+    <section class="gen-main" id="gen-workbook-panel" role="tabpanel" aria-labelledby="gen-workbook-tab" hidden>
+      <form class="gen-panel" id="workbook-form">
+        <h2>Структура книги</h2>
+        <div class="gen-field">
+          <label for="workbook-sheets">Количество листов</label>
+          <input id="workbook-sheets" type="number" min="2" max="5" step="1" value="2" required />
+        </div>
+        <div class="gen-field">
+          <label for="workbook-tables">Таблиц на листе</label>
+          <input id="workbook-tables" type="number" min="2" max="4" step="1" value="2" required />
+        </div>
+        <div class="gen-workbook-range">
+          <div class="gen-field">
+            <label for="workbook-min-rows">Минимум строк</label>
+            <input id="workbook-min-rows" type="number" min="1" max="1000" step="1" value="12" required />
+          </div>
+          <div class="gen-field">
+            <label for="workbook-max-rows">Максимум строк</label>
+            <input id="workbook-max-rows" type="number" min="1" max="1000" step="1" value="40" required />
+          </div>
+        </div>
+        <label class="gen-checkbox">
+          <input id="workbook-equal-rows" type="checkbox" />
+          <span>Одинаковое число строк в первых двух таблицах</span>
+        </label>
+        <div class="gen-actions">
+          <button type="submit" class="gen-btn primary">Скачать книгу XLSX</button>
+        </div>
+        <p id="workbook-status" role="status"></p>
+      </form>
+      <section class="gen-preview">
+        <h2>Таблицы в книге</h2>
+        <p class="gen-workbook-note">На каждом листе есть заказы и доставки с общим ID заказа. Таблицы разделены пустыми строками или столбцами.</p>
+        <div id="workbook-summary" class="gen-preview-body" hidden></div>
+      </section>
+    </section>
+
     <script type="module" src="/src/generator.ts"></script>
+    <script type="module" src="/src/workbook-generator.ts"></script>
   </body>
 </html>

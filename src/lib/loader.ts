@@ -130,13 +130,14 @@ async function loadExcel(
 /**
  * Превращает массив строк в структурированный объект с типами
  */
-function buildParsedData(
+export function buildParsedData(
   allRows: (string | number | null | Date)[][],
   options: LoadOptions,
   fileName: string,
   delimiter: string,
   delimiterAuto: boolean,
   sourceFormat: "csv" | "xlsx" | "xls" | "unknown",
+  formattedHeader = false,
 ): ParsedData {
   if (allRows.length === 0) {
     return {
@@ -155,7 +156,7 @@ function buildParsedData(
     };
   }
 
-  const detectedHeaders = detectHeaders(allRows);
+  const detectedHeaders = formattedHeader || detectHeaders(allRows);
   const finalHasHeaders = options.hasHeaders ?? detectedHeaders;
   const dropFirstRow = options.dropFirstRow ?? false;
 
@@ -215,7 +216,7 @@ function isDatetimeString(s: string): boolean {
   return ISO_DATETIME_RE.test(s.trim());
 }
 
-function isBooleanValue(v: unknown): boolean {
+export function isBooleanValue(v: unknown): boolean {
   if (v === null || v === undefined) return false;
   if (typeof v === "boolean") return true;
   const s = String(v).trim().toLowerCase();
@@ -375,7 +376,7 @@ export function inferColumnTypes(
 
     for (const row of rows) {
       const val = row[colIdx];
-      if (val === null || val === undefined || val === "") continue;
+      if (val === null || val === undefined || (typeof val === "string" && !val.trim())) continue;
 
       totalNonEmpty++;
 

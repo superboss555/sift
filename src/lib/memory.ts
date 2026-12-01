@@ -54,19 +54,19 @@ function estimateNumericCompact(data: ParsedData): number {
  * Собирает статистику памяти.
  */
 export function collectMemoryStats(
-    file: File,
-    data: ParsedData,
+    fileSize: number,
+    tables: readonly ParsedData[],
 ): MemoryStats {
     const perf = (performance as unknown) as {
         memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number };
     };
 
     return {
-        fileSize: file.size,
-        parsedSize: estimateParsedSize(data),
+        fileSize,
+        parsedSize: tables.reduce((bytes, data) => bytes + estimateParsedSize(data), 0),
         heapUsed: perf.memory?.usedJSHeapSize ?? 0,
         heapLimit: perf.memory?.jsHeapSizeLimit ?? 0,
-        numericCompactSize: estimateNumericCompact(data),
+        numericCompactSize: tables.reduce((bytes, data) => bytes + estimateNumericCompact(data), 0),
     };
 }
 

@@ -482,11 +482,28 @@ std::string ascii(const Argument* arg) {
 
 int run(int argc, Argument** argv) {
 #ifdef _WIN32
-    if (argc == 2 && ascii(argv[1]) == "pick") {
-        const auto path = sift::pick_csv().u8string();
-        std::cout << "{\"path\":";
-        quoted(std::cout, {reinterpret_cast<const char*>(path.data()), path.size()});
-        std::cout << "}\n" << std::flush;
+    if (argc == 2 && (ascii(argv[1]) == "pick" || ascii(argv[1]) == "pick-many")) {
+        const bool multiple = ascii(argv[1]) == "pick-many";
+        const auto paths = sift::pick_files(multiple);
+        const auto print_path = [](const std::filesystem::path& path) {
+            const auto utf8 = path.u8string();
+            quoted(std::cout, {reinterpret_cast<const char*>(utf8.data()), utf8.size()});
+        };
+        if (multiple) {
+            std::cout << "{\"paths\":[";
+            bool first = true;
+            for (const auto& path : paths) {
+                if (!first) std::cout << ',';
+                print_path(path);
+                first = false;
+            }
+            std::cout << "]}\n";
+        } else {
+            std::cout << "{\"path\":";
+            print_path(paths.empty() ? std::filesystem::path{} : paths.front());
+            std::cout << "}\n";
+        }
+        std::cout << std::flush;
         return 0;
     }
 #endif

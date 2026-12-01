@@ -1,7 +1,16 @@
+import type { ParsedData } from "./loader.js";
+import type { OutputColumnNames } from "./prepare-data.js";
+
 const DB_NAME = 'sift-db';
 const DB_VERSION = 1;
 const STORE_NAME = 'sessions';
 const SESSION_KEY = 'current';
+
+export interface PreparedFileIdentity {
+    size: number;
+    fileKey?: string;
+    digest?: string;
+}
 
 export interface SavedSession {
     key: string;
@@ -10,6 +19,11 @@ export interface SavedSession {
     fileType: string;
     fileBlob?: Blob;
     nativeId?: string;
+    preparedKey?: string;
+    preparedData?: ParsedData;
+    preparedFile?: PreparedFileIdentity;
+    columns?: number[];
+    columnNames?: OutputColumnNames;
     hasHeaders: boolean;
     dropFirstRow: boolean;
     delimiter: string;
@@ -56,9 +70,16 @@ export async function saveSession(
     return writeSession(session);
 }
 
-export function saveNativeSession(nativeId: string, fileName: string, fileSize: number, hasHeaders: boolean, delimiter: string) {
+export function saveNativeSession(nativeId: string, fileName: string, fileSize: number, hasHeaders: boolean, delimiter: string,
+    preparedKey?: string, columns?: number[], columnNames?: OutputColumnNames) {
     return writeSession({ key: SESSION_KEY, nativeId, fileName, fileSize, hasHeaders, delimiter,
-        fileType: "text/csv", dropFirstRow: false, savedAt: Date.now() });
+        preparedKey, columns, columnNames, fileType: "text/csv", dropFirstRow: false, savedAt: Date.now() });
+}
+
+export function savePreparedSession(data: ParsedData, preparedKey: string, preparedFile?: PreparedFileIdentity) {
+    const { fileName, hasHeaders, dropFirstRow, delimiter } = data;
+    return writeSession({ key: SESSION_KEY, preparedData: data, preparedKey, preparedFile, fileName,
+        fileSize: 0, fileType: "", hasHeaders, dropFirstRow, delimiter, savedAt: Date.now() });
 }
 
 async function writeSession(session: SavedSession): Promise<void> {

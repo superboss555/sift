@@ -18,61 +18,33 @@
       <!-- Единая зона загрузки -->
       <div id="drop-zone">
         <div class="drop-icon">📂</div>
-        <p class="drop-title">Открыть файл из Проводника</p>
+        <p class="drop-title">Открыть файлы из Проводника</p>
         <p class="drop-sub">
-          <span class="drop-action">Нажмите для выбора файла</span>
+          <button id="pick-import-files" class="drop-action" type="button">Выбрать файлы</button>
         </p>
         <p class="drop-formats">Поддерживаются: .csv, .xlsx, .xls</p>
         <input
           type="file"
           id="file-input"
           accept=".csv,.xlsx,.xls"
+          multiple
           style="display: none"
         />
       </div>
 
       <!-- Кнопка «Открыть датасет из проекта» -->
       <button id="load-from-project-btn" class="load-from-project-btn">
-        📁 Открыть датасет из проекта
+        📁 Открыть датасеты из проекта
       </button>
 
 
-      <!-- Полоса текущего файла -->
-      <div id="current-file-bar" class="current-file-bar">
-        <span class="current-file-label">Загружен файл:</span>
-        <span id="current-file-name" class="current-file-name">—</span>
-        <button id="new-file-btn" class="new-file-btn">Загрузить другой</button>
-      </div>
-
-      <!-- Панель управления -->
-      <div id="controls-bar" class="controls-bar">
-        <label class="control">
-          <input type="checkbox" id="has-headers" checked />
-          <span>Первая строка — заголовки</span>
-        </label>
-
-        <div class="control-divider"></div>
-
-        <label id="delimiter-label" class="control">
-          <span>Разделитель:</span>
-          <select id="delimiter-select" class="delimiter-select">
-            <option value="auto">Авто</option>
-            <option value=",">Запятая ( , )</option>
-            <option value=";">Точка с запятой ( ; )</option>
-            <option value="&#9;">Табуляция ( \t )</option>
-            <option value="|">Вертикальная черта ( | )</option>
-          </select>
-          <span id="delimiter-detected" class="delimiter-chip"></span>
-        </label>
-      </div>
-
-      <div id="status-line" class="status-line"></div>
-      <div id="error"></div>
+      <div id="status-line" class="status-line" role="status"></div>
+      <div id="error" role="alert"></div>
       <div id="result"></div>
 
       <!-- FAB-кнопка "Дальше" -->
       <div id="next-btn-wrapper" class="next-btn-wrapper">
-        <button id="next-btn" class="next-btn" title="Перейти к визуализации">
+        <button id="next-btn" class="next-btn" title="Перейти в конструктор" style="display: none">
           <span>Дальше</span>
           <svg
             width="20"
@@ -91,11 +63,26 @@
       </div>
     </div>
 
-    <!-- ==================== СТРАНИЦА 2: ВИЗУАЛИЗАЦИЯ ==================== -->
+    <section id="page-prepare" class="page import-prepare">
+      <header class="app-header import-prepare-title">
+        <button type="button" id="prepare-back" class="toolbar-btn">← К предпросмотру</button>
+        <h1>Конструктор таблицы</h1>
+      </header>
+      <div class="import-prepare-layout">
+        <aside id="prepare-sources" class="import-panel" aria-label="Исходные таблицы"></aside>
+        <main id="prepare-editor" class="import-editor"></main>
+      </div>
+      <footer class="import-prepare-footer">
+        <p id="prepare-status" role="status" aria-live="polite"></p>
+        <button type="button" id="prepare-next" class="next-btn">К диаграммам →</button>
+      </footer>
+    </section>
+
+    <!-- ==================== СТРАНИЦА 3: ВИЗУАЛИЗАЦИЯ ==================== -->
     <div id="page-visualize" class="page">
       <!-- Верхняя панель управления -->
       <header class="viz-toolbar">
-        <button id="back-btn" class="toolbar-btn" title="Вернуться к загрузке">
+        <button id="back-btn" class="toolbar-btn" title="Вернуться в конструктор">
           <svg
             width="16"
             height="16"
@@ -502,62 +489,10 @@
       <p id="native-power-fallback-message"></p>
       <form method="dialog"><button class="toolbar-btn system-apply" autofocus>Понятно</button></form>
     </dialog>
-    <!-- Модальное окно выбора режима первой строки -->
-    <div id="header-mode-modal" class="modal-overlay">
-      <div class="modal">
-        <h3 class="modal-title">Что делать с первой строкой?</h3>
-        <p class="modal-text">
-          Вы отключили использование первой строки как заголовков. Выберите, как
-          поступить с ней:
-        </p>
-        <div class="modal-options">
-          <button id="modal-drop" class="modal-option">
-            <span class="modal-option-title">Удалить строку</span>
-            <span class="modal-option-desc"
-              >Первая строка будет отброшена. Данные начнутся со второй
-              строки.</span
-            >
-          </button>
-          <button id="modal-keep" class="modal-option warn">
-            <span class="modal-option-title">Оставить как данные</span>
-            <span class="modal-option-desc"
-              >Первая строка станет строкой данных. Может привести к ошибкам
-              типизации.</span
-            >
-          </button>
-        </div>
-        <button id="modal-cancel" class="modal-cancel">Отмена</button>
-      </div>
-    </div>
-
-    <!-- Модальное окно: превратить первую строку в заголовки -->
-    <div id="promote-headers-modal" class="modal-overlay">
-      <div class="modal">
-        <h3 class="modal-title">Сделать первую строку заголовками?</h3>
-        <p class="modal-text">
-          Первая строка будет использована как названия колонок. Остальные
-          строки сдвинутся вверх — количество строк данных уменьшится на одну.
-        </p>
-        <div class="modal-warning">
-          Если первая строка содержит данные, её значения будут потеряны для
-          анализа, а типы колонок могут определиться некорректно.
-        </div>
-        <div class="modal-options">
-          <button id="promote-confirm" class="modal-option">
-            <span class="modal-option-title">Да, сделать заголовками</span>
-            <span class="modal-option-desc"
-              >Первая строка станет названиями колонок</span
-            >
-          </button>
-        </div>
-        <button id="promote-cancel" class="modal-cancel">Отмена</button>
-      </div>
-    </div>
-
     <!-- Модальное окно: файловый браузер проекта -->
     <div id="dataset-modal" class="modal-overlay">
       <div class="modal dataset-browser-modal">
-        <h3 class="modal-title">Открыть файл из проекта</h3>
+        <h3 class="modal-title">Открыть файлы из проекта</h3>
         <p class="modal-text">
           Поддерживаются <b>.csv</b>, <b>.xlsx</b>, <b>.xls</b>. Можно
           перемещаться по папкам проекта.
@@ -575,7 +510,10 @@
           </div>
           <div id="dataset-modal-list" class="dataset-modal-list"></div>
         </div>
-        <button id="dataset-modal-cancel" class="modal-cancel">Закрыть</button>
+        <div class="import-project-actions">
+          <button id="dataset-modal-cancel" class="modal-cancel">Закрыть</button>
+          <button id="dataset-import-confirm" type="button" class="toolbar-btn" disabled>Добавить выбранные</button>
+        </div>
       </div>
     </div>
 
