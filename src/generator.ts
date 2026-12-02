@@ -1,4 +1,5 @@
 import * as XLSX from "xlsx";
+import { reportIssue, requestJson } from "./lib/diagnostics.js";
 
 import { generateRows, salesCsvChunks, salesRows, type SaleRow, type GenOptions } from "./lib/sales-data.js";
 
@@ -80,9 +81,10 @@ function readOptions(): GenOptions | null {
   return { rows, seed, missingRate, seasonality };
 }
 
-function showError(msg: string) {
+function showError(msg: string, error: unknown = msg) {
   errorEl.textContent = msg;
   errorEl.style.display = "block";
+  reportIssue("SIFT_GENERATOR", "Генератор данных", error);
 }
 function hideError() {
   errorEl.style.display = "none";
@@ -138,24 +140,10 @@ async function saveDatasetToProject(
   buffer: ArrayBuffer,
   filename: string,
 ): Promise<void> {
-  try {
-    const res = await fetch("/api/save-dataset", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "X-Filename": filename,
-      },
-      body: buffer,
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`Сервер ответил ${res.status}: ${text}`);
-    }
-    const json = (await res.json()) as { path: string; size: number };
-    showSaved(json.path, json.size);
-  } catch (err) {
-    throw new Error(`Не удалось сохранить: ${(err as Error).message}`);
-  }
+  const saved = await requestJson<{ path: string; size: number }>("/api/save-dataset", {
+    method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Filename": filename }, body: buffer,
+  });
+  showSaved(saved.path, saved.size);
 }
 
 function showSaved(path: string, size: number) {
@@ -230,7 +218,7 @@ async function exportExcel(save: boolean) {
     else downloadBlob(buffer, filename, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
     exportStatus.textContent = "XLSX подготовлен · " + formatBytes(buffer.byteLength);
   } catch (error) {
-    showError("Не удалось подготовить XLSX. Для большого набора выберите CSV. " + (error as Error).message);
+    showError("Не удалось подготовить XLSX. Для большого набора выберите CSV. " + (error as Error).message, error);
     exportStatus.textContent = "";
   } finally {
     setBusy(false);
@@ -290,7 +278,7 @@ async function exportCsv() {
     if ((error as Error).name === "AbortError") exportStatus.textContent = "Сохранение CSV отменено";
     else {
       exportStatus.textContent = "";
-      showError("Не удалось сохранить CSV: " + (error as Error).message);
+      showError("Не удалось сохранить CSV: " + (error as Error).message, error);
     }
   } finally {
     task = undefined;

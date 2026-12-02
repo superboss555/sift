@@ -47,7 +47,7 @@ function estimateParsedSize(data: ParsedData): number {
  */
 function estimateNumericCompact(data: ParsedData): number {
     const numericCols = data.columnTypes.filter((c) => c.type === 'numeric').length;
-    return numericCols * data.rowCount * 8; // Float64 = 8 байт на значение
+    return numericCols * data.rows.length * 8; // Float64 = 8 байт на значение
 }
 
 /**

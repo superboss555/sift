@@ -1,4 +1,5 @@
 import type { BoxPlotChunkResult } from "../sift-core.js";
+import { reportIssue } from "../diagnostics.js";
 
 export interface BoxPlotDrawOptions {
   xLabel?: string;
@@ -492,7 +493,7 @@ export class BoxPlotRenderer {
           legendY + LEGEND_H / 2,
         );
       } catch (e) {
-        console.error("[BoxPlotRenderer] Легенда (vertical):", e);
+        reportIssue("SIFT_CHART_LEGEND", "Легенда боксплота", e);
       }
     }
 
@@ -957,7 +958,7 @@ export class BoxPlotRenderer {
           legendY + LEGEND_H / 2,
         );
       } catch (e) {
-        console.error("[BoxPlotRenderer] Легенда (horizontal):", e);
+        reportIssue("SIFT_CHART_LEGEND", "Легенда боксплота", e);
       }
     }
 

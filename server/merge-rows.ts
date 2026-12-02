@@ -2,12 +2,43 @@ import { mkdir, mkdtemp, readdir, realpath, rm, stat, statfs } from "node:fs/pro
 import { join, sep } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { setImmediate as yieldEventLoop } from "node:timers/promises";
-import type { MergePlan, MergeProgress, MergeRow } from "../src/lib/merge-plan.js";
+import { parseRange } from "../src/lib/import-tables.js";
+import type { MergePlan, MergeProgress, MergeRow, MergeSource } from "../src/lib/merge-plan.js";
 import { compareCells, duplicateKey, empty, keyFor, typeMatches, type CleanupReading, type JoinReading } from "../src/lib/prepare-data.js";
-import { checkMergeFile, MergeInputs, type LocalMergeFile, type SelectedRow } from "./merge-input.js";
+import { checkMergeFile, MergeInputs, type InputPosition, type LocalMergeFile, type SelectedRow } from "./merge-input.js";
 import { externalSort } from "./merge-sort.js";
+import type { logIssue } from "./diagnostics.js";
 
 const MiB = 1024 ** 2;
+const MIN_FREE_WORK_BYTES = 16 * MiB;
+
+export function mergeDiskFull(error: unknown) {
+  const { code, message } = (error as { code?: string; message?: string } | undefined) ?? {};
+  return code === "ENOSPC" || code === "EDQUOT" || code === "SQLITE_FULL" ||
+    /(?:SQLITE_FULL|database or disk is full)/i.test(message ?? "");
+}
+
+async function checkWorkspaceSpace(directory: string) {
+  const volume = await statfs(directory);
+  const free = volume.bavail * volume.bsize;
+  if (free < MIN_FREE_WORK_BYTES) {
+    throw new Error("На рабочем диске недостаточно места для объединения: свободно " +
+      (free / MiB).toFixed(1) + " МиБ, требуется не менее 16 МиБ. Освободите место или выберите другую рабочую папку.");
+  }
+}
+export type MergePosition = InputPosition & { pass: number };
+export type MergeResume = { rows: number; input?: number; total?: number; bytes?: number; cursor?: MergePosition };
+export interface CsvPacket {
+  rows: number;
+  position: number;
+  offset: number;
+  done: boolean;
+}
+interface DirectCsv {
+  open(source: MergeSource, file: LocalMergeFile, columns: number[], position?: MergePosition): Promise<void>;
+  read(): Promise<CsvPacket>;
+  checkpoint(): Promise<void>;
+}
 export interface MergeExecution {
   directory: string;
   executable: string;
@@ -16,6 +47,9 @@ export interface MergeExecution {
   signal: AbortSignal;
   portionRows?: () => number;
   control?: (progress: MergeProgress) => void | Promise<void>;
+  onRetry?: (issue: ReturnType<typeof logIssue>) => void;
+  resume?: MergeResume;
+  directCsv?: DirectCsv;
 }
 
 interface Lookup {
@@ -30,6 +64,12 @@ export class MergeRows {
   private pending = 0;
   private last = 0;
   private readonly needed = new Map<string, Set<number>>();
+  private readonly readWeights = new Map<string, { bytes: number; rows: number }>();
+  private completedInput = 0;
+  private pass = 0;
+  private readonly trackPosition: boolean;
+  private readonly start?: MergePosition;
+  position?: MergePosition;
   private readonly databasePath: string;
   private database?: DatabaseSync;
   private opened?: Promise<DatabaseSync>;
@@ -42,6 +82,33 @@ export class MergeRows {
       private readonly options: MergeExecution, private readonly temp: string) {
     this.databasePath = join(temp, "index.sqlite");
     const recipe = plan.recipe;
+    this.trackPosition = recipe.mode !== "join" && !plan.groups.length && !plan.sort &&
+      !Object.values(plan.clean).some(Boolean);
+    const passes = [recipe.base, ...recipe.joins.map(match => match.table), ...recipe.append.map(item => item.table)]
+      .flatMap(table => plan.groups.find(group => group.table === table)?.parts.map(part => part.table) ?? [table])
+      .map(table => {
+        const source = plan.sources.find(value => value.table === table)!;
+        const range = source.range && parseRange(source.range);
+        const rows = range ? Math.max(1, range.e.r - range.s.r + 1 - Number(source.hasHeaders || source.dropFirstRow)) : 1;
+        return { source, rows };
+      });
+    const rowsByFile = new Map<string, number>();
+    for (const { source, rows } of passes) rowsByFile.set(source.file, (rowsByFile.get(source.file) ?? 0) + rows);
+    this.progress.processedInput = 0;
+    this.progress.totalInput = 0;
+    for (const { source, rows } of passes) {
+      // Excel XML can expand far beyond the ZIP size. Budget the workbook once and apportion it across its selected ranges.
+      const bytes = Math.max(1, files.get(source.file)!.fileBytes) * (rows / rowsByFile.get(source.file)!);
+      this.readWeights.set(source.table, { bytes, rows });
+      this.progress.totalInput += bytes;
+    }
+    if (this.trackPosition && options.resume?.cursor) {
+      this.start = options.resume.cursor;
+      this.position = { ...this.start };
+      this.progress.rows = this.progress.inputRows = options.resume.rows;
+      this.progress.processedInput = options.resume.input ?? 0;
+      this.progress.bytes = options.resume.bytes ?? 0;
+    }
     for (const field of recipe.fields) this.need(field.table, field.column);
     for (const append of recipe.append) for (const i of append.columns) if (i >= 0) this.need(append.table, i);
     for (const match of recipe.joins) {
@@ -49,7 +116,7 @@ export class MergeRows {
       this.need(match.table, match.right);
     }
     this.inputs = new MergeInputs(options.executable, files, () => this.dictionary(),
-      options.signal, () => this.checkpoint(true), options.memoryBytes);
+      options.signal, () => this.checkpoint(true), options.memoryBytes, options.onRetry);
   }
 
   static async open(plan: MergePlan, files: Map<string, LocalMergeFile>, options: MergeExecution) {
@@ -65,8 +132,7 @@ export class MergeRows {
     options.signal.throwIfAborted();
     await mkdir(options.directory, { recursive: true });
     const directory = await realpath(options.directory);
-    const volume = await statfs(directory);
-    if (volume.bavail * volume.bsize < 16 * MiB) throw new Error("На рабочем диске недостаточно свободного места.");
+    await checkWorkspaceSpace(directory);
     const temp = await mkdtemp(join(directory, "sift-merge-"));
     return new MergeRows(plan, files, options, temp);
   }
@@ -96,16 +162,15 @@ export class MergeRows {
     return this.openedStrings ??= this.openDB(join(this.temp, "strings.sqlite")).then(db => this.strings = db);
   }
 
-  async checkpoint(force = false) {
+  async checkpoint(force = false, packet = false) {
     this.options.signal.throwIfAborted();
-    if (!force && ++this.pending < Math.min(2048, this.options.portionRows?.() || 2048)) return;
+    if (!force && !packet && ++this.pending < Math.min(2048, this.options.portionRows?.() || 2048)) return;
     this.pending = 0;
     await yieldEventLoop(undefined, { signal: this.options.signal });
     const now = Date.now();
     if (force || now - this.last >= 200) {
       this.last = now;
-      const room = await statfs(this.temp);
-      if (room.bavail * room.bsize < 16 * MiB) throw new Error("На рабочем диске осталось слишком мало места.");
+      await checkWorkspaceSpace(this.temp);
       const names = await readdir(this.temp);
       let bytes = 0;
       for (const name of names) bytes += (await stat(join(this.temp, name)).catch(() => undefined))?.size ?? 0;
@@ -138,11 +203,79 @@ export class MergeRows {
       const source = this.plan.sources.find(value => value.table === part.table)!;
       const projection = part.columns;
       const columns = projection ? [...new Set(needed.map(index => projection[index]))].sort((a, b) => a - b) : needed;
-      for await (const row of this.inputs.rows(source, columns, this.walked)) {
+      const weight = this.readWeights.get(source.table)!;
+      const pass = this.pass++;
+      if (this.start && pass < this.start.pass) {
+        this.completedInput += weight.bytes;
+        continue;
+      }
+      const start = this.start?.pass === pass ? this.start : undefined;
+      const fileBytes = Math.max(1, this.files.get(source.file)!.fileBytes);
+      let consumed = start?.offset ?? 0;
+      let rows = start && source.range ? start.position - parseRange(source.range).s.r - Number(source.hasHeaders || source.dropFirstRow) : 0;
+      const update = (fraction: number) => {
+        this.progress.processedInput = this.completedInput + weight.bytes * Math.min(1, fraction);
+      };
+      const native = this.options.directCsv;
+      if (native && source.format === "csv") {
+        this.progress.directCsv = true;
+        const file = this.files.get(source.file)!;
+        await checkMergeFile(file);
+        const { recipe } = this.plan;
+        const mapping = table === recipe.base ? recipe.fields.map(field => field.table === table ? field.column : -1) :
+          recipe.append.find(item => item.table === table)!.columns;
+        await native.open(source, file, mapping, start);
+        if (this.progress.stage !== "charts") {
+          this.progress.stage = "charts";
+          await this.checkpoint(true);
+        }
+        let position = start?.position ?? 0;
+        for (;;) {
+          this.options.signal.throwIfAborted();
+          const packet = await native.read();
+          if (!Number.isSafeInteger(packet.rows) || packet.rows < 0 || !Number.isSafeInteger(packet.position) ||
+              packet.position - position < packet.rows || !Number.isSafeInteger(packet.offset) ||
+              packet.offset < consumed || packet.offset > file.fileBytes ||
+              (packet.done ? packet.offset !== file.fileBytes : packet.offset === consumed)) {
+            throw new Error("Нарушена последовательность порций объединённого CSV.");
+          }
+          this.progress.bytes += packet.offset - consumed;
+          consumed = packet.offset;
+          position = packet.position;
+          update(consumed / fileBytes);
+          this.progress.rows += packet.rows;
+          this.progress.inputRows += packet.rows;
+          if (packet.rows) this.progress.packetRows = packet.rows;
+          this.position = { pass, position, offset: consumed };
+          await native.checkpoint();
+          await this.checkpoint(false, true);
+          if (packet.done) break;
+        }
+        this.completedInput += weight.bytes;
+        update(0);
+        continue;
+      }
+      delete this.progress.directCsv;
+      delete this.progress.packetRows;
+      const walked = source.format === "csv" ? (bytes: number) => {
+        consumed += bytes;
+        update(consumed / fileBytes);
+        return this.walked(bytes);
+      } : this.walked;
+      for await (const row of this.inputs.rows(source, columns, walked, start)) {
+        if (source.format !== "csv") update(++rows / weight.rows);
+        if (this.trackPosition) {
+          this.position ??= { pass, position: 0 };
+          this.position.pass = pass;
+          this.position.position = row.position;
+          this.position.offset = row.offset;
+        }
         this.progress.inputRows++;
         if (!projection) yield row;
-        else yield { id: row.id, cells: Object.fromEntries(needed.map(i => [i, row.cells[projection[i]]])) };
+        else yield { ...row, cells: Object.fromEntries(needed.map(i => [i, row.cells[projection[i]]])) };
       }
+      this.completedInput += weight.bytes;
+      update(0);
     }
   }
 
@@ -316,8 +449,14 @@ export class MergeRows {
         }
         yield row;
       }
+      if (size) {
+        db!.exec("COMMIT");
+        size = 0;
+      }
     } finally {
-      if (size) db!.exec("COMMIT");
+      if (size) {
+        try { db!.exec("ROLLBACK"); } catch { /* SQLite may have already rolled back. */ }
+      }
     }
   }
 
@@ -337,12 +476,12 @@ export class MergeRows {
         yield row;
       }
       for (const id of new Set(this.plan.sources.map(source => source.file))) await checkMergeFile(this.files.get(id)!);
+      this.progress.processedInput = this.progress.totalInput;
       this.progress.final = { joins: this.joins.map(join => ({ ...join })), removed: { ...this.removed } };
       await this.checkpoint(true);
     } catch (error) {
-      const message = (error as Error).message || "";
-      if (/(?:ENOSPC|SQLITE_FULL|database or disk is full)/i.test(message)) {
-        throw new Error("На рабочем диске закончилась память для объединения. Выберите другую папку.");
+      if (mergeDiskFull(error)) {
+        throw new Error("На рабочем диске недостаточно места или исчерпан лимит рабочих файлов. Освободите место или выберите другую рабочую папку.", { cause: error });
       }
       throw error;
     }

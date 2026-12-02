@@ -26,6 +26,22 @@
 namespace {
 using namespace std::chrono;
 
+std::size_t utf8_width(std::string_view text, std::size_t i) {
+    const auto first = static_cast<unsigned char>(text[i]);
+    if (first < 128) return 1;
+    const std::size_t width = first >= 0xc2 && first <= 0xdf ? 2
+        : first >= 0xe0 && first <= 0xef ? 3 : first >= 0xf0 && first <= 0xf4 ? 4 : 0;
+    if (width == 0 || i + width > text.size()) return 0;
+    const auto second = static_cast<unsigned char>(text[i + 1]);
+    if ((first == 0xe0 && second < 0xa0) || (first == 0xed && second >= 0xa0)
+        || (first == 0xf0 && second < 0x90) || (first == 0xf4 && second > 0x8f)) return 0;
+    for (std::size_t j = 1; j < width; ++j) {
+        const auto byte = static_cast<unsigned char>(text[i + j]);
+        if (byte < 0x80 || byte > 0xbf) return 0;
+    }
+    return width;
+}
+
 void quoted(std::ostream& out, std::string_view value) {
     out << '"';
     for (std::size_t i = 0; i < value.size(); ++i) {
@@ -38,20 +54,8 @@ void quoted(std::ostream& out, std::string_view value) {
         } else if (c < 128) {
             out << static_cast<char>(c);
         } else {
-            const std::size_t width = c >= 0xc2 && c <= 0xdf ? 2
-                : c >= 0xe0 && c <= 0xef ? 3 : c >= 0xf0 && c <= 0xf4 ? 4 : 0;
-            if (width == 0 || i + width > value.size()) {
-                out << "\\ufffd";
-                continue;
-            }
-            const auto second = static_cast<unsigned char>(value[i + 1]);
-            bool valid = !(c == 0xe0 && second < 0xa0) && !(c == 0xed && second >= 0xa0)
-                && !(c == 0xf0 && second < 0x90) && !(c == 0xf4 && second > 0x8f);
-            for (std::size_t j = 1; j < width; ++j) {
-                const auto byte = static_cast<unsigned char>(value[i + j]);
-                valid = valid && byte >= 0x80 && byte <= 0xbf;
-            }
-            if (!valid) out << "\\ufffd";
+            const auto width = utf8_width(value, i);
+            if (!width) out << "\\ufffd";
             else {
                 out << value.substr(i, width);
                 i += width - 1;
@@ -59,6 +63,67 @@ void quoted(std::ostream& out, std::string_view value) {
         }
     }
     out << '"';
+}
+
+std::string_view decimal_with_comma(std::string_view text) {
+    // Browser trim() also recognizes non-breaking and other Unicode spaces.
+    auto first = text.size();
+    std::size_t end = 0;
+    for (std::size_t i = 0; i < text.size(); ) {
+        const auto width = utf8_width(text, i);
+        auto code = static_cast<unsigned char>(text[i]) & (width >= 2 ? (0x7f >> width) : 0xff);
+        for (std::size_t j = 1; j < width; ++j) code = (code << 6) | (static_cast<unsigned char>(text[i + j]) & 0x3f);
+        const bool space = width && ((code >= 9 && code <= 13) || code == 32 || code == 0xa0 || code == 0x1680 ||
+            (code >= 0x2000 && code <= 0x200a) || code == 0x2028 || code == 0x2029 || code == 0x202f ||
+            code == 0x205f || code == 0x3000 || code == 0xfeff);
+        if (!space) {
+            first = std::min(first, i);
+            end = i + std::max<std::size_t>(1, width);
+        }
+        i += std::max<std::size_t>(1, width);
+    }
+    if (first >= end) return {};
+    text = text.substr(first, end - first);
+    std::size_t offset = 0;
+    const auto sign = [&] {
+        if (offset < text.size() && (text[offset] == '+' || text[offset] == '-')) ++offset;
+    };
+    const auto digits = [&] {
+        const auto before = offset;
+        while (offset < text.size() && text[offset] >= '0' && text[offset] <= '9') ++offset;
+        return before != offset;
+    };
+    sign();
+    if (!digits() || offset == text.size() || text[offset++] != ',' || !digits()) return {};
+    if (offset < text.size() && (text[offset] == 'e' || text[offset] == 'E')) {
+        ++offset;
+        sign();
+        if (!digits()) return {};
+    }
+    return offset == text.size() ? text : std::string_view{};
+}
+
+void merge_csv_value(std::string& target, std::string_view text, bool numeric) {
+    if (numeric && text.find(',') != text.npos) {
+        if (const auto decimal = decimal_with_comma(text); !decimal.empty()) {
+            target.assign(decimal);
+            target[target.find(',')] = '.';
+            return;
+        }
+    }
+    target.clear();
+    for (std::size_t i = 0, start = 0; ; ) {
+        if (i == text.size()) {
+            target.append(text.substr(start));
+            return;
+        }
+        if (const auto width = utf8_width(text, i)) i += width;
+        else {
+            target.append(text.substr(start, i - start));
+            target.append("\xef\xbf\xbd");
+            start = ++i;
+        }
+    }
 }
 
 std::optional<double> number(std::string_view raw) {
@@ -264,7 +329,7 @@ struct Results {
 
 bool option_index(int value) { return value >= -1 && value < 2048; }
 
-void scan_rows(int width, const Options& options) {
+void scan_rows(int width, const Options& options, const std::filesystem::path& checkpoint_path, const std::string& checkpoint_key) {
     if (width < 1 || width > 2048) throw std::runtime_error("Invalid stream width");
     for (const auto column : {options.histogram_column, options.date_column, options.sum_column,
              options.scatter_x, options.scatter_y, options.chart.first, options.chart.second}) {
@@ -275,29 +340,172 @@ void scan_rows(int width, const Options& options) {
 #endif
     const auto started = steady_clock::now();
     auto published = started;
-    std::uint64_t prior_rows = 0;
     const sift::WorkControl control(false);
     Results results(options);
+    std::string cursor;
+    std::int64_t prior_elapsed{};
+    std::uint8_t completed{};
+    if (!checkpoint_path.empty()) {
+        try {
+            sift::Checkpoint archive(checkpoint_path, true);
+            std::uint32_t version{};
+            std::string key;
+            archive(version); archive(key); archive(cursor); archive(prior_elapsed); archive(completed);
+            if (version != 2 || key != checkpoint_key || prior_elapsed < 0 || prior_elapsed > 31'536'000'000LL || completed > 1) {
+                throw std::runtime_error("Checkpoint does not match merged scan");
+            }
+            results.checkpoint(archive);
+            archive.finish();
+            if (results.rows && cursor.empty()) throw std::runtime_error("Missing merged cursor");
+        } catch (const std::exception&) {
+            results = Results(options);
+            cursor.clear();
+            prior_elapsed = 0;
+            completed = 0;
+        }
+        std::cout << "{\"type\":\"merge-resume\",\"directCsv\":true,\"rows\":" << results.rows
+                  << ",\"done\":" << (completed ? "true" : "false") << ",\"cursor\":";
+        quoted(std::cout, cursor);
+        std::cout << "}\n" << std::flush;
+    }
+    auto prior_rows = results.rows;
+    auto last_checkpoint = steady_clock::time_point{};
+    bool checkpoint_failed = false;
     sift::Row row(width);
     const auto publish = [&](bool done, steady_clock::time_point now) {
         const auto seconds_elapsed = std::max(duration<double>(now - published).count(), 0.001);
         results.write(0, 0, done, control, results.rows, (results.rows - prior_rows) / seconds_elapsed,
-            duration_cast<milliseconds>(now - started).count(), false);
+            prior_elapsed + (completed ? 0 : duration_cast<milliseconds>(now - started).count()), checkpoint_failed);
         published = now;
         prior_rows = results.rows;
     };
+    if (results.rows || completed) publish(completed != 0, started);
+    if (completed) return;
+    const auto save = [&](bool done) {
+        if (checkpoint_path.empty()) return;
+        const auto now = steady_clock::now();
+        if (!done && now - last_checkpoint < seconds{2}) return;
+        last_checkpoint = now;
+        try {
+            auto temporary = checkpoint_path;
+            temporary += ".tmp";
+            sift::Checkpoint archive(temporary, false);
+            std::uint32_t version = 2;
+            auto key = checkpoint_key;
+            auto elapsed = prior_elapsed + duration_cast<milliseconds>(now - started).count();
+            auto finished = static_cast<std::uint8_t>(done);
+            archive(version); archive(key); archive(cursor); archive(elapsed); archive(finished);
+            results.checkpoint(archive);
+            archive.finish();
+            std::filesystem::rename(temporary, checkpoint_path);
+            checkpoint_failed = false;
+        } catch (const std::exception&) {
+            checkpoint_failed = true;
+        }
+    };
+    const auto read_length = [] {
+        std::array<unsigned char, 4> length{};
+        if (!std::cin.read(reinterpret_cast<char*>(length.data()), length.size())) throw std::runtime_error("Incomplete merged row");
+        std::uint32_t size{};
+        for (unsigned i = 0; i < length.size(); ++i) size |= std::uint32_t{length[i]} << (8 * i);
+        return size;
+    };
+    const auto read_offset = [&] {
+        const auto low = std::uint64_t{read_length()};
+        return low | (std::uint64_t{read_length()} << 32);
+    };
+    const auto read_text = [&](std::uint32_t limit) {
+        const auto length = read_length();
+        if (length == 0 || length > limit) throw std::runtime_error("Invalid merged input text");
+        std::string text(length, '\0');
+        if (!std::cin.read(text.data(), text.size())) throw std::runtime_error("Incomplete merged input text");
+        return text;
+    };
+    std::optional<sift::CsvReader> csv;
+    std::uint64_t csv_position = 0, csv_size = 0;
+    std::vector<int> csv_mapping;
+    std::vector<bool> csv_numeric;
+    sift::Row csv_cells;
+    std::cin.tie(nullptr);
     for (;;) {
         const auto frame = std::cin.get();
         if (frame == 0) break;
+        if (frame == 3) {
+            const auto text = read_text(128 * 1024);
+            const std::filesystem::path path(std::u8string(text.begin(), text.end()));
+            const auto flag = std::cin.get();
+            auto delimiter = std::cin.get();
+            const auto offset = read_offset();
+            csv_position = read_offset();
+            csv_size = std::filesystem::file_size(path);
+            if (offset > csv_size || flag < 0 || flag > 1) throw std::runtime_error("Invalid merged CSV position");
+            if (delimiter == 0) delimiter = sift::detect_delimiter(path);
+            if (delimiter < 0 || std::string_view(",;\t|").find(static_cast<char>(delimiter)) == std::string_view::npos) {
+                throw std::runtime_error("Invalid merged CSV delimiter");
+            }
+            csv_mapping.clear();
+            csv_numeric.clear();
+            std::vector<int> selected;
+            for (int i = 0; i < width; ++i) {
+                const auto index = read_length();
+                const auto numeric = std::cin.get();
+                if (index > 2048 || numeric < 0 || numeric > 1) throw std::runtime_error("Invalid merged CSV column");
+                csv_mapping.push_back(index ? static_cast<int>(index - 1) : -1);
+                csv_numeric.push_back(numeric != 0);
+                if (index) selected.push_back(static_cast<int>(index - 1));
+            }
+            std::sort(selected.begin(), selected.end());
+            selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
+            for (auto& index : csv_mapping) {
+                if (index >= 0) index = static_cast<int>(std::lower_bound(selected.begin(), selected.end(), index) - selected.begin());
+            }
+            csv.emplace(path, static_cast<char>(delimiter));
+            if (offset) csv->seek(offset);
+            else if (flag && sift::next_preview_record(*csv, csv_cells)) ++csv_position;
+            csv->project(selected);
+            continue;
+        }
+        if (frame == 4) {
+            const auto limit = read_length();
+            if (!csv || limit == 0 || limit > 65'536) throw std::runtime_error("Invalid merged CSV batch");
+            const auto begin = steady_clock::now();
+            const auto before = results.rows;
+            bool more = true;
+            for (std::uint32_t i = 0; i < limit; ++i) {
+                more = csv->next(csv_cells);
+                if (!more) break;
+                ++csv_position;
+                if (csv->fields()) {
+                    for (std::size_t column = 0; column < row.size(); ++column) {
+                        const auto index = csv_mapping[column];
+                        if (index < 0 || static_cast<std::size_t>(index) >= csv_cells.size()) row[column].clear();
+                        else merge_csv_value(row[column], csv_cells[index], csv_numeric[column]);
+                    }
+                    results.add(row, row.size(), results.rows);
+                }
+                if ((i + 1) % 256 == 0 && steady_clock::now() - begin >= milliseconds{80}) break;
+            }
+            const auto offset = csv->bytes();
+            if (offset > csv_size || (!more && offset != csv_size)) throw std::runtime_error("CSV file changed during processing");
+            if (!more) csv.reset();
+            std::cout << "{\"type\":\"merge-csv\",\"position\":" << csv_position << ",\"offset\":" << offset
+                      << ",\"rows\":" << (results.rows - before) << ",\"done\":" << (!more ? "true" : "false") << "}\n" << std::flush;
+            const auto now = steady_clock::now();
+            if ((!prior_rows && results.rows) || now - published >= milliseconds{200}) publish(false, now);
+            continue;
+        }
+        if (frame == 2) {
+            const auto length = read_length();
+            if (!length || length > 512) throw std::runtime_error("Invalid merged cursor");
+            cursor.resize(length);
+            if (!std::cin.read(cursor.data(), length)) throw std::runtime_error("Incomplete merged cursor");
+            save(false);
+            continue;
+        }
         if (frame != 1) throw std::runtime_error("Unexpected end of merged rows");
         std::uint64_t row_bytes = 0;
         for (auto& field : row) {
-            std::array<unsigned char, 4> length{};
-            if (!std::cin.read(reinterpret_cast<char*>(length.data()), length.size())) {
-                throw std::runtime_error("Incomplete merged row");
-            }
-            std::uint32_t size = 0;
-            for (unsigned i = 0; i < length.size(); ++i) size |= std::uint32_t{length[i]} << (8 * i);
+            const auto size = read_length();
             row_bytes += size;
             if (row_bytes > 16 * 1024 * 1024) throw std::runtime_error("Merged row exceeds 16 MiB");
             field.resize(size);
@@ -307,6 +515,7 @@ void scan_rows(int width, const Options& options) {
         const auto now = steady_clock::now();
         if (results.rows == 1 || now - published >= milliseconds{200}) publish(false, now);
     }
+    if (!cursor.empty() || results.rows == 0) save(true);
     publish(true, steady_clock::now());
 }
 
@@ -585,7 +794,22 @@ int run(int argc, Argument** argv) {
     }
     if (mode == "rows") {
         std::vector<int> columns;
-        for (int arg = 5; arg < argc; ++arg) {
+        int first_column = 5;
+        std::uint64_t position = 0;
+        if (argc >= 8 && ascii(argv[5]) == "--offset") {
+            const auto parse = [](const std::string& text) {
+                std::uint64_t value{};
+                const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+                if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) throw std::runtime_error("Invalid CSV checkpoint offset");
+                return value;
+            };
+            const auto offset = parse(ascii(argv[6]));
+            position = parse(ascii(argv[7]));
+            if (offset > total || !offset || !position) throw std::runtime_error("Invalid CSV checkpoint offset");
+            reader->seek(offset);
+            first_column = 8;
+        }
+        for (int arg = first_column; arg < argc; ++arg) {
             const auto index = integer(ascii(argv[arg]));
             if (!index || *index < 0 || *index >= 2048 || (!columns.empty() && columns.back() >= *index)) {
                 throw std::runtime_error("Expected sorted, unique CSV columns from 0 to 2047");
@@ -593,8 +817,7 @@ int run(int argc, Argument** argv) {
             columns.push_back(*index);
         }
         sift::Row row;
-        std::uint64_t position = 0;
-        if (header == "1" && sift::next_preview_record(*reader, row)) ++position;
+        if (first_column == 5 && header == "1" && sift::next_preview_record(*reader, row)) ++position;
         if (!columns.empty()) reader->project(columns);
         while (reader->next(row)) {
             ++position;
@@ -611,7 +834,7 @@ int run(int argc, Argument** argv) {
     }
     std::filesystem::path checkpoint_path;
     std::string checkpoint_key;
-    if (argc >= 15 && ascii(argv[argc - 3]) == "--checkpoint") {
+    if (argc >= 15 && ascii(argv[argc - 3]) == (streamed ? "--merge-checkpoint" : "--checkpoint")) {
         checkpoint_path = argv[argc - 2];
         checkpoint_key = ascii(argv[argc - 1]);
         argc -= 3;
@@ -675,7 +898,7 @@ int run(int argc, Argument** argv) {
                                        || o.bins < 1 || o.bins > 512))) {
         throw std::runtime_error("Invalid aggregation settings");
     }
-    if (streamed) scan_rows(integer(ascii(argv[2])).value_or(0), o);
+    if (streamed) scan_rows(integer(ascii(argv[2])).value_or(0), o, checkpoint_path, checkpoint_key);
     else scan(*reader, header == "1", o, total, controlled, checkpoint_path, checkpoint_key);
     return 0;
 }

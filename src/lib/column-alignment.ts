@@ -71,6 +71,21 @@ function confident(first: Profile, second: Profile) {
     shared >= 0.8 * Math.max(first.values.size, second.values.size);
 }
 
+export function sameAppendSchema(base: ParsedData, source: ParsedData) {
+  if (!base.hasHeaders || !source.hasHeaders || base.headers.length !== source.headers.length ||
+      !base.rows.length || !source.rows.length) return false;
+  const columns = new Map(base.headers.map((name, column) => [headerKey(name), column]));
+  if (columns.size !== base.headers.length) return false;
+  const names = source.headers.map(headerKey);
+  if (new Set(names).size !== names.length) return false;
+  return names.every((name, column) => {
+    const left = columns.get(name);
+    if (!name || /^col_\d+$/.test(name) || left === undefined) return false;
+    const kind = columnProfile(base, left).kind;
+    return kind !== "mixed" && kind !== "empty" && kind === columnProfile(source, column).kind;
+  });
+}
+
 export const fieldId = ({ table, column }: Field) => table + ":" + column;
 
 type Target = { field: Field; profiles: Profile[]; label: string };
@@ -96,6 +111,7 @@ export function planAppend(
 
   for (const table of [base, ...sources]) {
     const origin = data.get(table)!;
+    const sameSchema = table !== base && sameAppendSchema(data.get(base)!, origin);
     const existing = [...targets];
     const arranged = new Map<string, number>();
     const controls: AppendReview[] = [];
@@ -116,7 +132,8 @@ export function planAppend(
       const matching = label ? existing.filter(item => item.label === label) : [];
       const decision = table === base ? "new" : decisions.get(fieldId(field)) ?? "auto";
       const available = existing.filter(target => target.profiles.every(other => compatible(profile, other)));
-      const related = matching.find(item => available.includes(item)) ?? matching[0];
+      const schemaTarget = sameSchema ? matching.find(item => item.field.table === base) : undefined;
+      const related = schemaTarget ?? matching.find(item => available.includes(item)) ?? matching[0];
       let target: Target | undefined;
       let reason = "";
       if (decision === "omit") {
@@ -124,15 +141,15 @@ export function planAppend(
         continue;
       }
       if (decision === "auto") {
-        if (matching.length > 1 || (matching.length && columns.some(i => i !== column && headerKey(headers(table)[i]) === label))) {
+        if (!schemaTarget && (matching.length > 1 || (matching.length && columns.some(i => i !== column && headerKey(headers(table)[i]) === label)))) {
           reason = "Есть несколько одноимённых полей. Проверьте, куда относятся значения.";
         } else if (related && !available.includes(related)) {
           reason = "Одноимённый столбец имеет другой тип. Значения вынесены отдельно.";
-        } else if (related && related.profiles.every(other => confident(profile, other))) {
+        } else if (related && (schemaTarget || related.profiles.every(other => confident(profile, other)))) {
           const id = fieldId(related.field);
           if (!arranged.has(id) && !manual.has(id)) {
             target = related;
-            reason = "Совпали название, тип и большинство примеров.";
+            reason = schemaTarget ? "Совпали названия и типы во всей таблице." : "Совпали название, тип и большинство примеров.";
           } else reason = "Поле уже занято другим столбцом этой таблицы.";
         } else if (related) {
           reason = "Одного названия мало. Проверьте примеры и выберите, объединять ли столбцы.";

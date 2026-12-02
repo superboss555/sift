@@ -1,4 +1,5 @@
 import type { BoxPlotChunkResult } from "../sift-core.js";
+import { reportIssue } from "../diagnostics.js";
 import { formatNumberPrecise } from "./histogram-renderer.js";
 
 export interface GroupedBoxPlotDrawOptions {
@@ -523,7 +524,7 @@ export class GroupedBoxPlotRenderer {
           ctx.fillText(seriesNames[i], legendX + 18, y);
         }
       } catch (e) {
-        console.error("[GroupedBoxPlotRenderer] Легенда серий:", e);
+        reportIssue("SIFT_CHART_LEGEND", "Легенда группового боксплота", e);
       }
     }
 

@@ -1,9 +1,23 @@
 import { defineConfig, type Plugin } from "vite";
 import fs from "node:fs/promises";
 import path from "node:path";
+import type { ServerResponse } from "node:http";
 import { systemMonitor } from "./server/system-monitor.js";
-import { isNativeWorkspacePath, nativeStream, nativeWorkspaceDir } from "./server/native-stream.js";
+import { logIssue } from "./server/diagnostics.js";
+import { importFileKey, isNativeWorkspacePath, nativeStream, nativeWorkspaceDir } from "./server/native-stream.js";
 import { BROWSER_CSV_MAX_BYTES, LARGE_CSV_BROWSER_MESSAGE } from "./src/lib/csv-limits.js";
+
+const devOperations = {
+  SIFT_DATASET_SAVE: "/api/save-dataset",
+  SIFT_PROJECT_LIST: "/api/list-files",
+  SIFT_PROJECT_READ: "/api/read-file",
+};
+
+function devFailure(res: ServerResponse, status: number, code: keyof typeof devOperations, message: string, cause?: unknown) {
+  const issue = logIssue(code, message, devOperations[code], cause);
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(issue));
+}
 
 function siftDevExtras(): Plugin {
   return {
@@ -25,19 +39,14 @@ function siftDevExtras(): Plugin {
       // ---- 2. POST /api/save-dataset ----
       server.middlewares.use("/api/save-dataset", async (req, res) => {
         if (req.method !== "POST") {
-          res.statusCode = 405;
-          res.end("Method Not Allowed");
-          return;
+          return devFailure(res, 405, "SIFT_DATASET_SAVE", "Для сохранения нужен запрос POST.");
         }
 
         const rawName = req.headers["x-filename"];
         const filename = typeof rawName === "string" ? rawName : "";
 
         if (!/^[a-z0-9._-]+$/i.test(filename)) {
-          res.statusCode = 400;
-          res.setHeader("Content-Type", "text/plain; charset=utf-8");
-          res.end("Invalid filename");
-          return;
+          return devFailure(res, 400, "SIFT_DATASET_SAVE", "Недопустимое имя файла.");
         }
 
         try {
@@ -64,8 +73,7 @@ function siftDevExtras(): Plugin {
             }),
           );
         } catch (err) {
-          res.statusCode = 500;
-          res.end(String(err));
+          devFailure(res, 500, "SIFT_DATASET_SAVE", "Не удалось записать файл в папку датасетов.", err);
         }
       });
 
@@ -78,9 +86,7 @@ function siftDevExtras(): Plugin {
           .replace(/\/+$/, "");
 
         if (subPath.includes("..")) {
-          res.statusCode = 400;
-          res.end("Invalid path");
-          return;
+          return devFailure(res, 400, "SIFT_PROJECT_LIST", "Недопустимый путь к папке.");
         }
 
         const root = server.config.root.replace(/\\/g, "/");
@@ -89,17 +95,13 @@ function siftDevExtras(): Plugin {
         const absLower = absolute.replace(/\\/g, "/").toLowerCase();
 
         if (absLower !== rootLower && !absLower.startsWith(rootLower + "/")) {
-          res.statusCode = 403;
-          res.end("Path outside project");
-          return;
+          return devFailure(res, 403, "SIFT_PROJECT_LIST", "Папка должна находиться внутри проекта.");
         }
 
         try {
           const actual = await fs.realpath(absolute);
           if (isNativeWorkspacePath(server.config.root, actual)) {
-            res.statusCode = 403;
-            res.end("Access denied");
-            return;
+            return devFailure(res, 403, "SIFT_PROJECT_LIST", "Нет доступа к этой папке.");
           }
           const entries = await fs.readdir(actual, { withFileTypes: true });
 
@@ -112,16 +114,19 @@ function siftDevExtras(): Plugin {
             ".vite",
           ]);
 
-          const items = entries
+          const items = await Promise.all(entries
             .filter((e) => {
               if (e.name.startsWith(".")) return false;
               if (e.isDirectory() && IGNORED_DIRS.has(e.name)) return false;
               return e.isFile() || e.isDirectory();
             })
-            .map((e) => ({
-              name: e.name,
-              type: e.isDirectory() ? "dir" : "file",
-              path: subPath ? `${subPath}/${e.name}` : e.name,
+            .map(async (e) => {
+              const relative = subPath ? `${subPath}/${e.name}` : e.name;
+              if (e.isDirectory()) return { name: e.name, type: "dir", path: relative };
+              const full = path.join(actual, e.name);
+              const info = /\.(csv|xlsx|xls)$/i.test(e.name) ? await fs.lstat(full).catch(() => undefined) : undefined;
+              return { name: e.name, type: "file", path: relative,
+                fileKey: info?.isFile() ? importFileKey(full, info) : undefined };
             }));
 
           items.sort((a, b) => {
@@ -133,8 +138,7 @@ function siftDevExtras(): Plugin {
           res.setHeader("Content-Type", "application/json");
           res.end(JSON.stringify({ path: subPath, items }));
         } catch (err) {
-          res.statusCode = 404;
-          res.end("Cannot read directory: " + String(err));
+          devFailure(res, 404, "SIFT_PROJECT_LIST", "Не удалось прочитать папку проекта.", err);
         }
       });
 
@@ -145,9 +149,7 @@ function siftDevExtras(): Plugin {
         const url = new URL(req.url ?? "", "http://localhost");
         const rawPath = url.searchParams.get("path") ?? "";
         if (!rawPath) {
-          res.statusCode = 400;
-          res.end("No path");
-          return;
+          return devFailure(res, 400, "SIFT_PROJECT_READ", "Путь к файлу не указан.");
         }
 
         const root = server.config.root.replace(/\\/g, "/");
@@ -165,48 +167,34 @@ function siftDevExtras(): Plugin {
           const pLower = p.toLowerCase();
           const idx = pLower.indexOf(rootLower);
           if (idx === -1) {
-            res.statusCode = 403;
-            res.end("Path is outside project root");
-            return;
+            return devFailure(res, 403, "SIFT_PROJECT_READ", "Файл должен находиться внутри проекта.");
           }
           const rel = p.slice(idx + root.length).replace(/^\/+/, "");
           absolute = path.resolve(root, rel);
         } else {
           if (rawPath.includes("..")) {
-            res.statusCode = 400;
-            res.end("Invalid path");
-            return;
+            return devFailure(res, 400, "SIFT_PROJECT_READ", "Недопустимый путь к файлу.");
           }
           absolute = path.resolve(root, rawPath.replace(/^\/+/, ""));
         }
 
         const absLower = absolute.replace(/\\/g, "/").toLowerCase();
         if (absLower !== rootLower && !absLower.startsWith(rootLower + "/")) {
-          res.statusCode = 403;
-          res.end("Path escapes project root");
-          return;
+          return devFailure(res, 403, "SIFT_PROJECT_READ", "Файл должен находиться внутри проекта.");
         }
 
         try {
           const actual = await fs.realpath(absolute);
           if (isNativeWorkspacePath(server.config.root, actual)) {
-            res.statusCode = 403;
-            res.end("Access denied");
-            return;
+            return devFailure(res, 403, "SIFT_PROJECT_READ", "Нет доступа к этому файлу.");
           }
           const name = path.basename(absolute);
           const ext = name.split(".").pop()?.toLowerCase() ?? "";
           if (ext === "csv" && (await fs.stat(actual)).size > BROWSER_CSV_MAX_BYTES) {
-            res.statusCode = 413;
-            res.setHeader("Content-Type", "text/plain; charset=utf-8");
-            res.end(LARGE_CSV_BROWSER_MESSAGE);
-            return;
+            return devFailure(res, 413, "SIFT_PROJECT_READ", LARGE_CSV_BROWSER_MESSAGE);
           }
           if (ext === "xlsx" && (await fs.stat(actual)).size > BROWSER_CSV_MAX_BYTES) {
-            res.statusCode = 413;
-            res.setHeader("Content-Type", "text/plain; charset=utf-8");
-            res.end("Для большого XLSX запустите локальное ядро и откройте файл повторно.");
-            return;
+            return devFailure(res, 413, "SIFT_PROJECT_READ", "Для большого XLSX запустите локальное ядро и откройте файл повторно.");
           }
           const data = await fs.readFile(actual);
 
@@ -224,8 +212,7 @@ function siftDevExtras(): Plugin {
           res.setHeader("X-Filename", name);
           res.end(data);
         } catch (err) {
-          res.statusCode = 404;
-          res.end("File not found: " + String(err));
+          devFailure(res, 404, "SIFT_PROJECT_READ", "Не удалось прочитать файл из проекта.", err);
         }
       });
     },
@@ -240,6 +227,8 @@ export default defineConfig({
     // Явно фиксируем: dev-сервер не открывает браузер сам.
     // Иначе на Windows окно Edge выводится на передний план.
     open: false,
+    forwardConsole: false,
+    hmr: { overlay: false },
     fs: { deny: [".env", ".env.*", "*.{crt,pem}", "**/.git/**", "**/" + nativeWorkspaceDir + "/**",
       "**/sift-merge-??????/**", "**/sift-xlsx-??????/**"] },
     watch: {

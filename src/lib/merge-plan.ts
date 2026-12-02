@@ -47,9 +47,14 @@ export interface MergeProgress {
   bytes: number;
   rows: number;
   workBytes: number;
+  processedInput?: number;
+  totalInput?: number;
+  resumedRows?: number;
   batch?: string;
   charts?: number;
   inputRows?: number;
+  directCsv?: boolean;
+  packetRows?: number;
   final?: { joins: JoinReading[]; removed: CleanupReading };
 }
 

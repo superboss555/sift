@@ -1,4 +1,3 @@
-import "./monitor.css";
 import { formatBytes } from "./lib/memory.js";
 import { diskActivity, memoryLoad, percent, watchSystem } from "./lib/system-monitor.js";
 import { updateCpuTest } from "./native-cpu-test.js";

@@ -1,0 +1,46 @@
+.sift-notices {
+  position: fixed;
+  z-index: 10000;
+  right: 1rem;
+  bottom: 1rem;
+  display: grid;
+  gap: .625rem;
+  width: min(25rem, calc(100vw - 2rem));
+  pointer-events: none;
+}
+
+.sift-notice, #startup-issue {
+  position: relative;
+  padding: .875rem 2.5rem .875rem 1rem;
+  border: 1px solid #f0c2c2;
+  border-left: 4px solid #b42318;
+  border-radius: .625rem;
+  background: #fff;
+  color: #17243a;
+  box-shadow: 0 .5rem 1.5rem #17243a22;
+  pointer-events: auto;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.sift-notice.warn {
+  border-color: #ecd9aa;
+  border-left-color: #9a6200;
+}
+
+.sift-notice p, #startup-issue p { margin: .25rem 0; }
+.sift-notice code, #startup-issue code { font-size: .75rem; color: #465671; }
+.sift-notice button {
+  position: absolute;
+  top: .5rem;
+  right: .5rem;
+  width: 1.75rem;
+  height: 1.75rem;
+  border: 1px solid #c8d3e1;
+  border-radius: .375rem;
+  background: #f5f8fb;
+  color: inherit;
+  cursor: pointer;
+}
+
+#startup-issue { margin: 1rem auto; width: min(36rem, calc(100% - 2rem)); }

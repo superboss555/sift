@@ -3,6 +3,7 @@ import os from "node:os";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Plugin } from "vite";
 import type { DiskCounters, DiskInfo, SystemSample } from "../src/lib/system-monitor.js";
+import { logIssue } from "./diagnostics.js";
 
 const CPU_INTERVAL = 1_800;
 const WINDOWS_INTERVAL = 5_000;
@@ -76,20 +77,16 @@ function cpuClock(cores: ReturnType<typeof os.cpus>) {
   return { idle, total };
 }
 
-function windowsCounters(includeInventory: boolean): Promise<WindowsSample | null> {
+function windowsCounters(includeInventory: boolean): Promise<WindowsSample> {
   const command = `$includeInventory = $${includeInventory ? "true" : "false"}\n${windowsQuery}`;
   const encoded = Buffer.from(command, "utf16le").toString("base64");
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
       windowsHide: true, timeout: 8_000, maxBuffer: 128 * 1_024,
     }, (error, stdout) => {
-      if (!error) {
-        try {
-          resolve(JSON.parse(stdout.trim()) as WindowsSample);
-          return;
-        } catch { /* The next request can retry unavailable counters. */ }
-      }
-      resolve(null);
+      if (error) return reject(error);
+      try { resolve(JSON.parse(stdout.trim()) as WindowsSample); }
+      catch (failure) { reject(failure); }
     });
   });
 }
@@ -110,6 +107,7 @@ function createSystemSampler() {
   let nextWindowsCheck = 0;
   let nextInventory = 0;
   let sampling = false;
+  let windowsFailed = false;
   let gpuNames: string[] = [];
   let drives: DiskInfo[] = [];
   let installedMemory: number | null = null;
@@ -121,12 +119,16 @@ function createSystemSampler() {
     nextWindowsCheck = now + WINDOWS_INTERVAL;
     const inventory = now >= nextInventory;
     void windowsCounters(inventory).then((value) => {
-      if (!value) return;
+      windowsFailed = false;
       windows = { at: Date.now(), value };
       if (value.gpuNames) gpuNames = value.gpuNames;
       if (value.drives) drives = value.drives;
       if (value.installedMemory && Number.isFinite(value.installedMemory)) installedMemory = value.installedMemory;
       if (value.gpuNames && value.drives) nextInventory = now + 60_000;
+    }).catch(error => {
+      if (!windowsFailed) logIssue("SIFT_MONITOR_WINDOWS", "Показания датчиков Windows временно недоступны.",
+        "Мониторинг системы", error, true);
+      windowsFailed = true;
     }).finally(() => { sampling = false; });
   }
 
@@ -163,17 +165,20 @@ export const readSystemSnapshot = createSystemSampler();
 export function systemMonitor(): Plugin {
   function serve(request: IncomingMessage, response: ServerResponse) {
     response.setHeader("Cache-Control", "no-store");
+    response.setHeader("Content-Type", "application/json; charset=utf-8");
+    const fail = (status: number, message: string, error?: unknown) =>
+      response.writeHead(status).end(JSON.stringify(logIssue("SIFT_MONITOR_HTTP_" + status, message, "/api/system-monitor", error)));
     if (!isLoopback(request)) {
-      response.writeHead(403).end();
+      fail(403, "Показания доступны только на этом компьютере.");
       return;
     }
     if (request.method !== "GET") {
       response.setHeader("Allow", "GET");
-      response.writeHead(405).end();
+      fail(405, "Для показаний нужен запрос GET.");
       return;
     }
-    response.setHeader("Content-Type", "application/json; charset=utf-8");
-    response.end(JSON.stringify(readSystemSnapshot()));
+    try { response.end(JSON.stringify(readSystemSnapshot())); }
+    catch (error) { fail(500, "Не удалось получить показания системы.", error); }
   }
 
   return {

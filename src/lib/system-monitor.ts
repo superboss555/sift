@@ -1,3 +1,5 @@
+import { reportIssue, requestJson } from "./diagnostics.js";
+
 export interface DiskInfo {
   index: number;
   model: string;
@@ -39,6 +41,7 @@ export function diskActivity(counters: DiskCounters[]) {
 export function watchSystem(onSample: (sample: SystemSample | null) => void, enabled = () => true) {
   let timer: number | undefined;
   let fetching = false;
+  let unavailable = false;
 
   function schedule(delay = POLL_MS) {
     window.clearTimeout(timer);
@@ -54,17 +57,19 @@ export function watchSystem(onSample: (sample: SystemSample | null) => void, ena
     fetching = true;
     let sample: SystemSample | null = null;
     try {
-      const response = await fetch(new URL("../api/system-monitor", window.location.href), {
+      const candidate = await requestJson<SystemSample>("/api/system-monitor", {
         cache: "no-store",
         signal: AbortSignal.timeout(4_000),
       });
-      if (response.ok && response.headers.get("content-type")?.includes("application/json")) {
-        const candidate: SystemSample = await response.json();
-        if (typeof candidate.at === "number" && candidate.cpu && candidate.memory && candidate.gpu && candidate.disks) {
-          sample = candidate;
-        }
+      if (typeof candidate.at !== "number" || !candidate.cpu || !candidate.memory || !candidate.gpu || !candidate.disks) {
+        throw new Error("Ответ сервера не содержит показаний системы.");
       }
-    } catch { /* The page can still show browser-visible information. */ }
+      sample = candidate;
+      unavailable = false;
+    } catch (error) {
+      if (!unavailable && import.meta.env.DEV) reportIssue("SIFT_MONITOR_SAMPLE", "Получение показаний системы", error, "warn");
+      unavailable = true;
+    }
     fetching = false;
     schedule();
     if (!document.hidden) onSample(sample);

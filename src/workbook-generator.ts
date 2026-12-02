@@ -1,4 +1,5 @@
 import * as XLSX from "xlsx";
+import { reportIssue } from "./lib/diagnostics.js";
 
 const salesTab = document.querySelector<HTMLButtonElement>("#gen-sales-tab")!;
 const workbookTab = document.querySelector<HTMLButtonElement>("#gen-workbook-tab")!;
@@ -59,6 +60,7 @@ form.addEventListener("submit", event => {
   const max = readNumber("workbook-max-rows");
   if (min > max) {
     status.textContent = "Минимум строк должен быть меньше максимума или равен ему.";
+    reportIssue("SIFT_GENERATOR_RANGE", "Параметры книги Excel", status.textContent);
     return;
   }
   const equal = document.querySelector<HTMLInputElement>("#workbook-equal-rows")!.checked;
@@ -99,5 +101,6 @@ form.addEventListener("submit", event => {
     status.textContent = "Подготовлен файл " + name;
   } catch (error) {
     status.textContent = "Не удалось создать книгу. " + (error as Error).message;
+    reportIssue("SIFT_GENERATOR_WORKBOOK", "Генерация книги Excel", error);
   }
 });

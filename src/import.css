@@ -8,6 +8,18 @@
 #page-upload #error { white-space: pre-line; }
 #prepare-cancel-merge[hidden] { display: none; }
 
+.import-saved-merges { margin: 12px 0; }
+.import-saved-merges summary { cursor: pointer; font-weight: 650; }
+.import-saved-merge {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid #e2e8f0;
+}
+.import-saved-merge div { min-width: 0; overflow-wrap: anywhere; }
+
 .import-merge-controls {
   align-items: center;
   flex-wrap: wrap;

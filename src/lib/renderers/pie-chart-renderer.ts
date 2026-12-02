@@ -80,7 +80,7 @@ export function pieSeries(data: PieData, groups: string[], topN: number) {
   }
   const names = [...rankings].filter(([, value]) => value > 0)
     .sort(([a, aValue], [b, bValue]) => bValue - aValue || a.localeCompare(b, "ru"))
-    .slice(0, topN).map(([name]) => name);
+    .slice(0, topN).map(([name]) => name).sort((a, b) => a.localeCompare(b, "ru"));
   const visible = new Set(names);
 
   return selected.map(({ name, counts }) => {
@@ -106,27 +106,47 @@ interface PieOptions {
 const TAU = 2 * Math.PI;
 
 export class PieChartRenderer {
-  constructor(private readonly root: HTMLElement) {}
+  private readonly grid = document.createElement("div");
+  private readonly figures = new Map<string, { figure: HTMLElement; caption: HTMLElement; canvas: HTMLCanvasElement; legend: HTMLUListElement }>();
+
+  constructor(root: HTMLElement) {
+    this.grid.className = "sift-pies";
+    root.append(this.grid);
+  }
 
   draw(series: ReturnType<typeof pieSeries>, options: PieOptions) {
-    this.root.replaceChildren();
     const number = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: options.precision });
     const percent = new Intl.NumberFormat("ru-RU", {
       style: "percent", maximumFractionDigits: options.precision,
     });
-
-    const grid = document.createElement("div");
-    grid.className = "sift-pies";
-    this.root.append(grid);
-    for (const { name, total, slices } of series) {
-      const figure = document.createElement("figure");
-      const caption = document.createElement("figcaption");
+    const share = new Intl.NumberFormat("ru-RU", { style: "percent", maximumFractionDigits: Math.max(4, options.precision) });
+    const names = new Set(series.map(item => item.name));
+    for (const [name, item] of this.figures) {
+      if (names.has(name)) continue;
+      item.figure.remove();
+      this.figures.delete(name);
+    }
+    for (const [position, { name, total, slices }] of series.entries()) {
+      let item = this.figures.get(name);
+      if (!item) {
+        const figure = document.createElement("figure");
+        const caption = document.createElement("figcaption");
+        const canvas = document.createElement("canvas");
+        const legend = document.createElement("ul");
+        legend.className = "sift-pie-legend";
+        canvas.setAttribute("role", "img");
+        figure.append(caption, canvas, legend);
+        item = { figure, caption, canvas, legend };
+        this.figures.set(name, item);
+      }
+      const { figure, caption, canvas, legend } = item;
+      if (this.grid.children[position] !== figure) this.grid.insertBefore(figure, this.grid.children[position] ?? null);
       caption.textContent = name ? `${name} · Итого: ${number.format(total)}` : `Итого: ${number.format(total)}`;
       caption.title = caption.textContent;
-      figure.append(caption);
-      grid.append(figure);
-
-      if (!Number.isFinite(total) || total <= 0) {
+      const available = Number.isFinite(total) && total > 0;
+      canvas.hidden = !available;
+      legend.hidden = !available || !options.showLegend;
+      if (!available) {
         caption.textContent = Number.isFinite(total)
           ? `${name ? name + " · " : ""}Нет положительных значений`
           : "Сумма превышает числовой диапазон";
@@ -134,28 +154,25 @@ export class PieChartRenderer {
         continue;
       }
 
-      const canvas = document.createElement("canvas");
-      canvas.setAttribute("role", "img");
       canvas.setAttribute("aria-label", `${name ? name + ": " : ""}${slices.filter(({value}) => value > 0)
-        .map(({label, value}) => `${label} — ${percent.format(value / total)}`).join(", ")}`);
-      figure.append(canvas);
+        .map(({label, value}) => `${label} — ${share.format(value / total)}`).join(", ")}`);
       const segments = slices.filter(({ value }) => value > 0);
       const side = canvas.clientWidth;
       if (side < 1) continue;
       const dpr = window.devicePixelRatio || 1;
-      canvas.width = Math.round(side * dpr);
-      canvas.height = canvas.width;
+      const pixels = Math.round(side * dpr);
+      if (canvas.width !== pixels || canvas.height !== pixels) canvas.width = canvas.height = pixels;
       const ctx = canvas.getContext("2d");
       if (!ctx) continue;
-      ctx.scale(canvas.width / side, canvas.height / side);
+      ctx.setTransform(pixels / side, 0, 0, pixels / side, 0, 0);
+      ctx.clearRect(0, 0, side, side);
       const center = side / 2;
       const radius = center - 3;
       if (radius <= 0) continue;
       const hole = options.hole ? radius * 0.53 : 0;
       const boundaries: number[] = [];
       let angle = 0;
-      const legend = document.createElement("ul");
-      legend.className = "sift-pie-legend";
+      const entries = document.createDocumentFragment();
 
       for (const [index, slice] of segments.entries()) {
         const fraction = slice.value / total;
@@ -191,14 +208,14 @@ export class PieChartRenderer {
           const label = document.createElement("span");
           label.textContent = slice.label;
           const metric = document.createElement("strong");
-          metric.textContent = `${number.format(slice.value)} · ${percent.format(fraction)}`;
+          metric.textContent = `${number.format(slice.value)} · ${share.format(fraction)}`;
           item.title = `${slice.label}: ${metric.textContent}`;
           item.append(swatch, label, metric);
-          legend.append(item);
+          entries.append(item);
         }
       }
 
-      canvas.addEventListener("pointermove", (event) => {
+      canvas.onpointermove = (event) => {
         const rect = canvas.getBoundingClientRect();
         const x = event.clientX - rect.left - center;
         const y = event.clientY - rect.top - center;
@@ -206,9 +223,9 @@ export class PieChartRenderer {
         const angle = (Math.atan2(y, x) + Math.PI / 2 + TAU) % TAU;
         const slice = distance >= hole && distance <= radius
           ? segments[boundaries.findIndex((end) => angle < end)] : undefined;
-        canvas.title = slice ? `${slice.label}: ${number.format(slice.value)} · ${percent.format(slice.value / total)}` : "";
-      });
-      if (options.showLegend) figure.append(legend);
+        canvas.title = slice ? `${slice.label}: ${number.format(slice.value)} · ${share.format(slice.value / total)}` : "";
+      };
+      legend.replaceChildren(entries);
     }
   }
 }

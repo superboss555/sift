@@ -1,4 +1,4 @@
-import "./import.css";
+import { reportIssue, responseError, SiftError } from "./lib/diagnostics.js";
 import { collectMemoryStats, formatBytes, type MemoryStats } from "./lib/memory.js";
 import { BROWSER_CSV_MAX_BYTES } from "./lib/csv-limits.js";
 import { inferColumnTypes, type LoadOptions, type ParsedData } from "./lib/loader.js";
@@ -9,7 +9,7 @@ import {
 } from "./lib/import-tables.js";
 import { composeRows, editValue, headerKey, resultHeaders, uniqueHeaders, withOutputColumnNames, withUniqueHeaders, workRows,
   type Clean, type CleanupReading, type Edit, type Field, type JoinReading, type OutputColumnNames, type Recipe, type Sort } from "./lib/prepare-data.js";
-import { columnProfile, fieldId, joinKeyType, kinds, planAppend, suggestJoin, type AppendChoice } from "./lib/column-alignment.js";
+import { columnProfile, fieldId, joinKeyType, kinds, planAppend, sameAppendSchema, suggestJoin, type AppendChoice } from "./lib/column-alignment.js";
 import { groupInputs, MAX_PREPARED_CELLS, suggestGroupedImportWithUnrelated, suggestLargeGroupedImport, type GroupedImport } from "./lib/grouped-import.js";
 import type { MergeEdit, MergeGroup, MergePlan, MergePreview } from "./lib/merge-plan.js";
 import { inspectImportCsv, nativeAvailable, pickImportFiles, readImportFile,
@@ -21,6 +21,7 @@ interface Source {
   id: string;
   name: string;
   size: number;
+  projectPath?: string;
   workbook?: WorkbookSource;
   streamed?: { sheets: string[]; complete: boolean };
   file?: File;
@@ -39,6 +40,7 @@ interface Table {
   full?: ParsedData;
   options: LoadOptions;
   provisional?: boolean;
+  sampleOnly?: boolean;
 }
 
 export type PreparedSelection = {
@@ -74,6 +76,8 @@ const fmt = new Intl.NumberFormat("ru-RU");
 const PAGE = 20;
 const PREVIEW_ROWS = 30;
 const PREVIEW_COLS = 64;
+const XLSX_FULL_PREVIEW_MAX_BYTES = 16 * 1024 ** 2;
+const XLSX_BROWSER_MAX_EXPANDED_BYTES = 128 * 1024 ** 2;
 const typeLabel = { numeric: "число", date: "дата", datetime: "дата и время", boolean: "логический",
   ordinal: "порядковый", string: "текст", mixed: "смешанный", empty: "пустой" };
 const delimiterOptions = [["auto", "Авто"], [",", "Запятая"], [";", "Точка с запятой"], ["\t", "Табуляция"], ["|", "Вертикальная черта"]];
@@ -279,12 +283,17 @@ export class ImportWorkspace {
 
   async addProject(items: { path: string; name: string }[]) {
     const useNative = await nativeAvailable;
-    await this.add(items.map(({ path, name }) => ({ name, open: async () => {
+    await this.add(items.map(({ path, name }) => ({ name, projectPath: path, open: async () => {
       if (useNative) return registerProjectImport(path);
       const response = await fetch("/api/read-file?path=" + encodeURIComponent(path));
-      if (!response.ok) throw new Error(response.status === 413 ? await response.text() : "Файл из проекта недоступен.");
+      if (!response.ok) throw await responseError(response);
       return new File([await response.blob()], name);
     } })));
+  }
+
+  isProjectFileLoaded(path: string, fileKey?: string) {
+    return this.sources.some(source => source.projectPath === path ||
+      Boolean(fileKey && [source.native?.fileKey, source.active?.fileKey, source.identity?.fileKey].includes(fileKey)));
   }
 
   private async pick() {
@@ -297,20 +306,22 @@ export class ImportWorkspace {
       }
       try {
         const { files, errors } = await pickImportFiles();
+        for (const issue of errors) reportIssue(issue.code, "Открытие «" + issue.name + "»", new SiftError(issue));
         await this.add(files.map(file => ({ name: file.name, open: async () => file })), errors.map(error => error.name + " — " + error.message));
-      } catch {
+      } catch (error) {
         this.input.click();
-        this.showError("Выбор через ядро недоступен. Для больших CSV можно выбрать файл из проекта после сборки ядра.");
+        this.showError("Выбор через ядро недоступен. Для больших CSV можно выбрать файл из проекта после сборки ядра.", error, "Выбор файлов");
       }
     } finally {
       this.pickerOpen = false;
     }
   }
 
-  showError(message: string) {
+  showError(message: string, cause: unknown = message, operation = "Импорт данных") {
     const block = el("error");
     block.style.display = message ? "block" : "none";
     block.textContent = message;
+    if (message && cause !== null) reportIssue("SIFT_IMPORT", operation, cause);
   }
 
   private async alreadyLoaded(file: File | undefined, native: NativeImportFile | undefined, readFile: () => Promise<File>) {
@@ -347,7 +358,7 @@ export class ImportWorkspace {
     return source.identity;
   }
 
-  private async add(tasks: { name: string; open: () => Promise<InputFile> }[], errors: string[] = []) {
+  private async add(tasks: { name: string; projectPath?: string; open: () => Promise<InputFile> }[], errors: string[] = []) {
     if (this.batchBusy || !tasks.length && !errors.length) return;
     this.batchBusy = true;
     this.showError("");
@@ -355,62 +366,94 @@ export class ImportWorkspace {
     try {
       for (const task of tasks) {
         el("status-line").textContent = "Читаем " + task.name + "…";
+        const started = performance.now();
+        const stagesMs: Record<string, number> = {};
+        const time = async <T>(stage: string, read: () => T | Promise<T>) => {
+          const start = performance.now();
+          try { return await read(); }
+          finally { stagesMs[stage] = Math.round(performance.now() - start); }
+        };
         try {
-          const opened = await task.open();
+          const opened = await time("open", task.open);
           if (!/\.(csv|xlsx|xls)$/i.test(opened.name)) throw new Error("Поддерживаются CSV, XLSX и XLS.");
           const file = opened instanceof File ? opened : undefined;
           const native = opened instanceof File ? undefined : opened;
           let contents = file ? Promise.resolve(file) : undefined;
-          const readFile = () => contents ??= readImportFile(native!);
-          if (await this.alreadyLoaded(file, native, readFile)) {
-            errors.push("«" + opened.name + "» уже загружен. Чтобы открыть файл заново, сначала уберите его из списка.");
+          const readFile = () => contents ??= time("transferFullFile", () => readImportFile(native!));
+          if (await time("checkDuplicate", () => this.alreadyLoaded(file, native, readFile))) {
+            const message = "«" + opened.name + "» уже загружен. Чтобы открыть файл заново, сначала уберите его из списка.";
+            errors.push(message);
+            reportIssue("SIFT_IMPORT_DUPLICATE", "Открытие файлов", message, "warn");
             continue;
           }
           const id = native?.id ?? crypto.randomUUID();
-          const source: Source = { id, name: opened.name, size: file?.size ?? native!.fileBytes, file, native, tables: [] };
+          const source: Source = {
+            id, name: opened.name, projectPath: task.projectPath, size: file?.size ?? native!.fileBytes, file, native, tables: [],
+          };
           if (/\.csv$/i.test(source.name)) {
             const settings = { delimiter: "auto" };
             const data = native
-              ? nativeData(await inspectImportCsv(native, true, "auto"), true, "auto")
-              : await readBrowserCsv(file!, settings);
+              ? nativeData(await time("nativeCsvSample", () => inspectImportCsv(native, true, "auto")), true, "auto")
+              : await time("parseFullCsv", () => readBrowserCsv(file!, settings));
             const table = this.makeTable(source, data, { ...settings, hasHeaders: data.hasHeaders });
             source.tables.push(table);
             if (native && source.size <= BROWSER_CSV_MAX_BYTES) {
-              try { await this.fullData(table); }
-              catch { errors.push(source.name + " — доступны сведения только по образцу CSV."); }
+              try { await time("fullCsv", () => this.fullData(table, readFile)); }
+              catch (error) {
+                errors.push(source.name + " — доступны сведения только по образцу CSV.");
+                reportIssue("SIFT_IMPORT_CSV_SAMPLE", "Чтение CSV «" + source.name + "»", error, "warn");
+              }
             }
           } else if (native && /\.xlsx$/i.test(source.name) &&
-            (source.size > BROWSER_CSV_MAX_BYTES || (await profileImportWorkbook(native)).expanded > 128 * 1024 ** 2)) {
-            await this.streamWorkbook(source, "initial");
+            (source.size > XLSX_FULL_PREVIEW_MAX_BYTES ||
+              (await time("xlsxProfile", () => profileImportWorkbook(native))).expanded > XLSX_FULL_PREVIEW_MAX_BYTES)) {
+            await time("streamXlsxSample", () => this.streamWorkbook(source, "initial"));
           } else {
             if (file && /\.xlsx$/i.test(file.name) && file.size > BROWSER_CSV_MAX_BYTES) {
               throw new Error("Большой XLSX откройте через кнопку Проводника или из проекта для чтения диапазонов.");
             }
             try {
-              source.workbook = await readWorkbook(await readFile());
+              const workbookFile = await readFile();
+              source.workbook = await time("parseFullWorkbook", () => readWorkbook(workbookFile));
             } catch (error) {
               if (!native || !/\.xlsx$/i.test(source.name)) throw error;
-              await this.streamWorkbook(source, "initial");
+              reportIssue("SIFT_IMPORT_XLSX_FALLBACK", "Чтение книги «" + source.name + "»", error, "warn", false);
+              await time("streamXlsxSample", () => this.streamWorkbook(source, "initial"));
             }
             if (source.workbook) {
               const problems: string[] = [];
-              for (const { sheet, range } of detectWorkbookTables(source.workbook)) {
+              const ranges = await time("detectWorkbookTables", () => detectWorkbookTables(source.workbook!));
+              const tableStart = performance.now();
+              for (const { sheet, range } of ranges) {
                 try { source.tables.push(this.readSheet(source, sheet, range)); }
-                catch (error) { problems.push(sheet + " — " + (error as Error).message); }
+                catch (error) {
+                  problems.push(sheet + " — " + (error as Error).message);
+                  reportIssue("SIFT_IMPORT_XLSX_SHEET", "Чтение листа «" + sheet + "»", error);
+                }
               }
+              stagesMs.prepareWorkbookTables = Math.round(performance.now() - tableStart);
               errors.push(...problems.map(problem => source.name + " / " + problem));
             }
           }
           this.sources.push(source);
-          this.refreshPreviews();
+          await time("renderPreview", () => this.refreshPreviews());
+          const rows = source.tables.reduce((sum, table) => sum + (table.full ?? table.data).rows.length, 0);
+          const elapsed = performance.now() - started;
+          console.info("[SIFT] [IMPORT_TIMING]", {
+            file: source.name, fileBytes: source.size, durationMs: Math.round(elapsed), stagesMs,
+            mode: source.streamed ? "Образцы диапазонов XLSX" :
+              native && (/\.csv$/i).test(source.name) && !source.tables[0]?.full ? "Образец CSV" : "Разбор файла целиком",
+            rowsPrepared: rows, rowsPerSecond: Math.round(rows * 1000 / Math.max(elapsed, 1)),
+          });
         } catch (error) {
           errors.push(task.name + " — " + (error as Error).message);
+          reportIssue("SIFT_IMPORT_FILE", "Открытие «" + task.name + "»", error);
         }
       }
     } finally {
       this.batchBusy = false;
       el("status-line").textContent = "";
-      this.showError(errors.join("\n"));
+      this.showError(errors.join("\n"), null);
       this.refreshPreviews();
     }
   }
@@ -445,13 +488,14 @@ export class ImportWorkspace {
   }
 
   restore(data: ParsedData, file?: File, active?: NativePreview, key?: string, columns?: number[], identity?: PreparedFileIdentity,
-    columnNames?: OutputColumnNames) {
+    columnNames?: OutputColumnNames, sampleOnly = false) {
     const source: Source = {
       id: crypto.randomUUID(), name: data.fileName, size: file?.size ?? active?.fileBytes ?? identity?.size ?? 0,
       file, active, identity, tables: [],
     };
     const settings = { hasHeaders: data.hasHeaders, dropFirstRow: data.dropFirstRow, delimiter: data.delimiterAuto ? "auto" : data.delimiter };
     const table = this.makeTable(source, data, settings);
+    table.sampleOnly = sampleOnly;
     source.tables.push(table);
     this.sources = [source];
     this.base = this.editing = table.id;
@@ -464,7 +508,7 @@ export class ImportWorkspace {
   }
 
   restoreMerge(data: ParsedData, key: string, id: string, plan: MergePlan, preview: MergePreview) {
-    this.restore(data, undefined, undefined, key);
+    this.restore(data, undefined, undefined, key, undefined, undefined, undefined, !preview.complete);
     this.result = { data, key, merge: { id, plan, preview, restored: true } };
     this.resultClean = { ...plan.clean };
     this.resultSort = plan.sort && { ...plan.sort };
@@ -484,12 +528,26 @@ export class ImportWorkspace {
     return table.data.sourceFormat === "csv" && Boolean(table.source.native || table.source.active);
   }
 
+  private isSample(table: Table) {
+    return !table.full && Boolean(table.sampleOnly || this.isNative(table) ||
+      (table.source.streamed && (table.provisional || table.data.rows.length < table.data.rowCount)));
+  }
+
+  private previewRowCount(table: Table) {
+    const data = table.full ?? table.data;
+    return this.isSample(table) ? data.rows.length : data.rowCount;
+  }
+
+  private tableRowLabel(table: Table) {
+    return fmt.format(this.previewRowCount(table)) + (this.isSample(table) ? " строк в образце" : " строк");
+  }
+
   private fileOverview(source: Source) {
     const tables = source.tables.map(table => table.full ?? table.data);
-    const partial = source.tables.some(table => this.isNative(table) && !table.full);
+    const partial = source.tables.some(table => this.isSample(table));
     const stats = source.memory ??= collectMemoryStats(source.size, tables);
     const originalSizeKnown = Boolean(source.size || source.file || source.native || source.active || source.identity);
-    const rows = tables.reduce((total, table) => total + table.rowCount, 0);
+    const rows = source.tables.reduce((total, table) => total + this.previewRowCount(table), 0);
     const columns = tables.reduce((total, table) => total + table.columnCount, 0);
     const ratio = !partial && stats.fileSize ? " ×" + (stats.parsedSize / stats.fileSize).toFixed(1) : "";
     return `<div class="import-overview">
@@ -523,8 +581,9 @@ export class ImportWorkspace {
         const data = table.full ?? table.data;
         const display = withUniqueHeaders(data);
         const rows = data.rows.slice(0, PREVIEW_ROWS);
-        const partial = this.isNative(table) && !table.full;
-        const count = partial ? "Образец · " + fmt.format(data.rowCount) + " строк" : fmt.format(data.rowCount) + " строк";
+        const partial = this.isSample(table);
+        const displayedCount = fmt.format(this.previewRowCount(table));
+        const count = (partial ? "Образец · " : "") + displayedCount + " строк";
         const codes = new Set(data.columnTypes.flatMap((column, i) =>
           column.type === "numeric" && columnProfile(data, i).kind === "code" ? [i] : []));
         const numeric = data.columnTypes.filter(column => column.type === "numeric").length - codes.size;
@@ -548,7 +607,7 @@ export class ImportWorkspace {
             <span class="status-chip ${data.hasHeaders ? "good" : "warn"}">${data.hasHeaders ? "Первая строка — заголовки" : data.dropFirstRow ? "Первая строка пропущена" : "Первая строка — данные"}</span>
             ${delimiter ? `<span class="status-chip info">${delimiter}${table.options.delimiter === "auto" ? " (авто)" : ""}</span>` : ""}
             <span class="status-chip info">Числовых колонок ${fmt.format(numeric)} из ${fmt.format(data.columnCount)}</span>
-            <span class="status-chip info">${fmt.format(data.rowCount)} строк ${partial ? "в образце" : "данных"}</span>
+            <span class="status-chip info">${displayedCount} строк ${partial ? "в образце" : "данных"}</span>
             ${table.provisional ? '<span class="status-chip warn">Границы требуют проверки</span>' : ""}
           </div>
           <h4 class="card-title import-preview-title">Типы колонок</h4>
@@ -584,7 +643,7 @@ export class ImportWorkspace {
           this.mergeDirectory = { id: directory.id, name: directory.name };
           el("status-line").textContent = "Рабочая папка: " + directory.name;
         }
-      } catch (error) { this.showError((error as Error).message); }
+      } catch (error) { this.showError((error as Error).message, error, "Выбор рабочей папки"); }
       return;
     }
     if (button.hasAttribute("data-find-ranges")) {
@@ -595,7 +654,7 @@ export class ImportWorkspace {
         await this.streamWorkbook(source, "full");
         this.invalidate();
       } catch (error) {
-        this.showError((error as Error).message);
+        this.showError((error as Error).message, error, "Чтение листов Excel");
       } finally {
         this.batchBusy = false;
         el("status-line").textContent = "";
@@ -669,10 +728,11 @@ export class ImportWorkspace {
       this.invalidate();
     } catch (error) {
       if (rangeInput) {
+        reportIssue("SIFT_IMPORT_RANGE", "Изменение диапазона Excel", error);
         const note = rangeError(rangeInput, (error as Error).message);
         rangeInput.focus({ preventScroll: true });
         note?.scrollIntoView({ block: "nearest" });
-      } else this.showError((error as Error).message);
+      } else this.showError((error as Error).message, error);
       button.disabled = false;
       return;
     } finally {
@@ -709,7 +769,7 @@ export class ImportWorkspace {
     this.upload.classList.remove("active");
     this.prepare.classList.add("active");
     this.renderEditor();
-    if (!this.result && (this.suggested || (this.mode === "single" && !this.recommendation(tables)))) void this.build(false);
+    if (!this.result && (this.suggested || (this.mode === "single" && !this.recommendAppend(tables) && !this.recommendation(tables)))) void this.build(false);
     window.scrollTo(0, 0);
   }
 
@@ -724,6 +784,12 @@ export class ImportWorkspace {
       : tables.some(table => this.isNative(table) && !table.full) ? undefined : suggestGroupedImportWithUnrelated(new Map(entries));
     this.suggestionCache = { entries, plan };
     return plan;
+  }
+
+  private recommendAppend(tables: Table[]) {
+    if (tables.length < 2 || tables.some(table => table.provisional)) return false;
+    const base = tables[0].full ?? tables[0].data;
+    return tables.slice(1).every(table => sameAppendSchema(base, table.full ?? table.data));
   }
 
   private makeRecipe(tables: Table[]) {
@@ -754,6 +820,12 @@ export class ImportWorkspace {
 
   private needsDisk(table: Table) {
     return Boolean(table.source.streamed) || this.isNative(table) && table.source.size > BROWSER_CSV_MAX_BYTES;
+  }
+
+  private requiresMergePlan(inputs: Table[], mode: Recipe["mode"]) {
+    const canStreamAll = inputs.every(table => table.data.sourceFormat !== "xls" && (table.source.native || table.source.active));
+    return (inputs.length > 1 && canStreamAll) || inputs.some(table => this.needsDisk(table) &&
+      (table.source.streamed ? canStreamAll || table.source.size > BROWSER_CSV_MAX_BYTES : mode !== "single"));
   }
 
   private diskPlan(recipe: Recipe, inputs: Table[], grouped?: GroupedImport): MergePlan {
@@ -787,7 +859,6 @@ export class ImportWorkspace {
     return {
       version: 1, recipe, groups, columns,
       sources: inputs.map(table => {
-        if (table.provisional) throw new Error("Проверьте границы таблицы на листе «" + table.sheet + "» или запустите поиск всех таблиц.");
         const native = table.source.native ?? table.source.active;
         if (!native) throw new Error("Для работы через диск откройте все источники из проекта или через Проводник.");
         return { table: table.id, file: native.id, format: table.data.sourceFormat as "csv" | "xlsx" | "xls",
@@ -824,13 +895,26 @@ export class ImportWorkspace {
     }
   }
 
-  private async fullData(table: Table) {
-    if (!this.isNative(table)) return table.data;
+  private async fullData(table: Table, readFile = () => readImportFile((table.source.native ?? table.source.active)!)) {
     if (table.full) return table.full;
+    const source = table.source;
+    if (source.streamed && table.sheet && table.range) {
+      if (!source.workbook) {
+        const { expanded } = await profileImportWorkbook(source.native!);
+        if (expanded > XLSX_BROWSER_MAX_EXPANDED_BYTES) {
+          throw new Error("«" + source.name + "» слишком велик для сборки в браузере. Для работы через диск откройте все источники из проекта или через Проводник.");
+        }
+        source.workbook = await readWorkbook(await readFile());
+      }
+      table.full = readRange(source.workbook, source.name, table.sheet, table.range, table.options);
+      source.memory = undefined;
+      return table.full;
+    }
+    if (!this.isNative(table)) return table.data;
     if (table.source.size > BROWSER_CSV_MAX_BYTES) {
       throw new Error("«" + table.source.name + "» превышает предел браузерной подготовки CSV в 64 МиБ. Выберите его как одну таблицу для потокового анализа.");
     }
-    const file = await readImportFile((table.source.native ?? table.source.active)!);
+    const file = await readFile();
     table.full = await readBrowserCsv(file, { ...table.options, delimiter: table.data.delimiter });
     table.source.memory = undefined;
     return table.full;
@@ -857,10 +941,11 @@ export class ImportWorkspace {
           throw new Error("Выберите хотя бы одну колонку основной таблицы.");
         }
       }
+      const provisional = inputs.find(table => table.provisional);
+      if (provisional) throw new Error("Проверьте границы таблицы на листе «" + provisional.sheet + "» или запустите поиск всех таблиц.");
       const inputKey = "import:" + base.id + ":" + this.revision;
       const restore = this.result?.merge?.restored && this.result.merge;
-      const useDisk = Boolean(restore) || this.useDisk ||
-        inputs.some(table => this.needsDisk(table) && (grouped || recipe.mode !== "single" || table.source.streamed));
+      const useDisk = Boolean(restore) || this.useDisk || this.requiresMergePlan(inputs, grouped ? "join" : recipe.mode);
       if (useDisk && (!this.result?.merge || this.mergeDirty)) {
         const plan = restore ? { ...restore.plan,
           clean: { ...this.resultClean }, sort: this.resultSort, edits: [...this.mergeEdits],
@@ -937,6 +1022,7 @@ export class ImportWorkspace {
       this.status.textContent = "";
     } catch (error) {
       this.status.textContent = (error as Error).name === "AbortError" ? "Предпросмотр отменён." : (error as Error).message;
+      reportIssue("SIFT_MERGE_PREVIEW", continueToCharts ? "Переход к диаграммам" : "Сборка предпросмотра", error);
     } finally {
       this.setPrepareBusy(false);
     }
@@ -944,7 +1030,8 @@ export class ImportWorkspace {
 
   private setPrepareBusy(busy: boolean) {
     this.prepareBusy = this.editor.inert = busy;
-    this.updateFinish(Boolean(this.recommendation(this.tables().filter(table => table.data.columnCount))));
+    const tables = this.tables().filter(table => table.data.columnCount);
+    this.updateFinish(this.recommendAppend(tables) || Boolean(this.recommendation(tables)));
     el<HTMLButtonElement>("prepare-back").disabled = busy;
   }
 
@@ -963,12 +1050,12 @@ export class ImportWorkspace {
     const { recipe, additions, inputs, data } = this.makeRecipe(tables);
     const others = inputs.slice(1);
     const aliases = new Map(resultHeaders(recipe, data).map((name, i) => [fieldId(recipe.fields[i]), name]));
-    const recommended = this.recommendation(tables);
+    const appendRecommended = this.recommendAppend(tables);
+    const recommended = appendRecommended ? undefined : this.recommendation(tables);
     if (!recommended) this.suggested = false;
     const grouped = this.suggested ? recommended : undefined;
     const diskInputs = grouped ? tables.filter(table => grouped.main.tables.includes(table.id) || grouped.extra.tables.includes(table.id)) : inputs;
-    const diskRequired = diskInputs.some(table => this.needsDisk(table) && (grouped || recipe.mode !== "single" || table.source.streamed)) ||
-      Boolean(this.result?.merge?.restored);
+    const diskRequired = this.requiresMergePlan(diskInputs, grouped ? "join" : recipe.mode) || Boolean(this.result?.merge?.restored);
     const diskAvailable = diskRequired || diskInputs.every(table => table.source.native || table.source.active);
     const used = new Set(grouped ? [...grouped.main.tables, ...grouped.extra.tables] : inputs.map(table => table.id));
     const titles = new Map(tables.map(table => [table.id, this.tableName(table)]));
@@ -984,7 +1071,7 @@ export class ImportWorkspace {
       ${source.tables.filter(table => tables.includes(table)).map(table =>
         `<button type="button" class="prepare-source" data-table="${table.id}" aria-pressed="${table.id === editing.id}" data-used="${used.has(table.id)}">
          <strong>${safe(titles.get(table.id))}</strong>
-        <span>${table.range ? safe(rangeLabel(table.range)) + " · " : ""}${fmt.format((table.full ?? table.data).rowCount)} ${this.isNative(table) && !table.full ? "строк в образце" : "строк"}${used.has(table.id) ? " · В сборке" : grouped ? " · Вне сборки" : ""}</span>
+        <span>${table.range ? safe(rangeLabel(table.range)) + " · " : ""}${this.tableRowLabel(table)}${used.has(table.id) ? " · В сборке" : grouped ? " · Вне сборки" : ""}</span>
          <small title="${safe(table.data.headers.join(", "))}">${safe(table.data.headers.join(" · "))}</small>
          </button>`).join("")}</div>`).join("")}`;
     const config = (table: Table) => {
@@ -1076,10 +1163,16 @@ export class ImportWorkspace {
           data-id="${group.tables[0]}" data-col="${column}" ${this.hidden.has(group.tables[0] + ":" + column) ? "" : "checked"}> ${safe(name)}</label>`).join("")}</div></div>`).join("")}</div>
         </details>` : ""}` : ""}
     </section>`;
-    this.editor.innerHTML = `${showPlan || ""}
+    const showAppend = appendRecommended && `<section class="import-panel import-recommendation">
+      <div class="import-table-head"><h2>Рекомендовано добавить строки</h2>
+        <button type="button" class="toolbar-btn import-primary" data-command="recommend-append">Собрать рекомендованный вариант</button></div>
+      <p class="import-note">У всех таблиц совпадают названия и типы столбцов. SIFT сложит строки друг под другом. Повторяющиеся записи сохранятся; при необходимости полные дубликаты можно убрать в настройках итоговой таблицы.</p>
+      <div class="import-expected"><strong>Таблиц — ${fmt.format(tables.length)}</strong><strong>Общих столбцов — ${fmt.format(tables[0].data.columnCount)}</strong></div>
+    </section>`;
+    this.editor.innerHTML = `${showAppend || showPlan || ""}
     ${grouped ? "" : `<section class="import-panel import-recipe">
       <h2>Как собрать данные?</h2>
-      ${!recommended && tables.length > 1 ? `<div class="import-start-guide">
+      ${!appendRecommended && !recommended && tables.length > 1 ? `<div class="import-start-guide">
         <h3>С чего начать</h3>
         <p>Однозначной схемы для этих таблиц нет. Выберите нужный результат: взять один набор данных, добавить строки из похожих таблиц или дополнить записи сведениями по общему ключу. Таблицы, которые не нужны в результате, можно оставить без флажка.</p>
       </div>` : ""}
@@ -1097,7 +1190,7 @@ export class ImportWorkspace {
               (this.sources.length > 1 ? " · " + table.source.name : ""),
           ]), base.id))}
           <p class="import-note">${base.range ? "Диапазон " + safe(rangeLabel(base.range)) + " · " : ""}
-            ${fmt.format((base.full ?? base.data).rowCount)} ${this.isNative(base) && !base.full ? "строк в образце" : "строк"}</p>
+            ${this.tableRowLabel(base)}</p>
           ${this.mode === "join" ? unmatched("Если совпадения нет") : ""}
         </div>
         ${this.mode === "single" ? "" : `<fieldset class="import-options import-table-choices"><legend>Дополнительные таблицы
@@ -1105,7 +1198,7 @@ export class ImportWorkspace {
           <div class="import-table-choice-grid">${tables.filter(table => table !== base).map(table => `<label>
           <input type="checkbox" data-action="include" data-id="${table.id}" ${this.selected.has(table.id) ? "checked" : ""}>
           <span><strong>${safe(titles.get(table.id))}</strong>
-          <small>${table.range ? safe(rangeLabel(table.range)) + " · " : ""}${fmt.format((table.full ?? table.data).rowCount)} ${this.isNative(table) && !table.full ? "строк в образце" : "строк"}</small>
+          <small>${table.range ? safe(rangeLabel(table.range)) + " · " : ""}${this.tableRowLabel(table)}</small>
           <small class="import-choice-columns" title="${safe(table.data.headers.join(" · "))}">${safe(table.data.headers.join(" · "))}</small>
           ${this.sources.length > 1 ? `<small>${safe(table.source.name)}</small>` : ""}</span></label>`).join("")}</div></fieldset>`}
         ${this.mode === "join" && others.length ? `<div class="import-caption import-join-repeat"><label><input type="checkbox" data-action="allow-multiple" ${recipe.allowMultiple ? "checked" : ""}>
@@ -1131,10 +1224,12 @@ export class ImportWorkspace {
         ${importHelp("Итоговая таблица", "Предпросмотр показывает, какие данные получатся с выбранными настройками. Из этой таблицы берутся поля для диаграмм. Правки и очистка выполняются в итоговой таблице.")}</h2>
         <button type="button" class="toolbar-btn" data-command="build">Собрать предпросмотр</button></header>
       ${diskAvailable ? `<div class="import-base-choice import-merge-controls">
-        <div><label class="import-caption"><input type="checkbox" data-action="merge-disk" ${this.useDisk || diskRequired ? "checked" : ""} ${diskRequired ? "disabled" : ""}> Собирать с использованием диска</label>
-          <p class="import-note">${diskRequired ? "Выбранные источники требуют порционного чтения." : "Рабочая папка нужна для крупных соединений, точной очистки дублей и сортировки."}</p></div>
-        ${this.useDisk || diskRequired ? `<button type="button" class="toolbar-btn" data-command="merge-directory">Рабочая папка</button>
-          <small class="import-note">${safe(this.mergeDirectory?.name ?? "Служебная папка SIFT")}</small>` : ""}
+        <div>${diskRequired ? '<strong>Чтение из исходных файлов</strong>' : `<label class="import-caption"><input type="checkbox" data-action="merge-disk" ${this.useDisk ? "checked" : ""}> Читать из исходного файла при расчёте</label>`}
+          <p class="import-note">${this.useDisk || diskRequired ? "SIFT сохраняет схему со ссылками на источники и читает строки порциями. Отдельный CSV создаётся по команде «Экспорт CSV»." : "При включении SIFT сохранит схему и будет читать строки с диска порциями."}</p></div>
+        ${this.useDisk || diskRequired ? `<details><summary>Временные данные</summary>
+          <p class="import-note">Папка используется для словарей Excel, индексов соединения, сортировки и удаления дублей.</p>
+          <button type="button" class="toolbar-btn" data-command="merge-directory">Изменить временную папку</button>
+          <small class="import-note">${safe(this.mergeDirectory?.name ?? "Служебная папка SIFT")}</small></details>` : ""}
       </div>` : ""}
       <div id="prepared-table-body"></div>
     </section>
@@ -1144,15 +1239,15 @@ export class ImportWorkspace {
     </details>`;
     this.renderSourceRows();
     this.renderResult();
-    this.updateFinish(Boolean(recommended));
+    this.updateFinish(appendRecommended || Boolean(recommended));
   }
 
-  private paged(data: ParsedData, page: number, action: "source" | "result", editable = true) {
+  private paged(data: ParsedData, page: number, action: "source" | "result", editable = true, sample = false) {
     const start = page * PAGE;
     return (data.rows.length ? grid(data, data.rows.slice(start, start + PAGE), start, editable) : '<p class="import-note">Таблица пуста.</p>') +
       (data.rows.length > PAGE ? `<div class="import-pages">
         <button type="button" class="toolbar-btn" data-command="${action}-prev" ${page === 0 ? "disabled" : ""}>←</button>
-        <span>${fmt.format(start + 1)}–${fmt.format(Math.min(start + PAGE, data.rows.length))} из ${fmt.format(data.rows.length)}</span>
+        <span>${fmt.format(start + 1)}–${fmt.format(Math.min(start + PAGE, data.rows.length))} из ${fmt.format(data.rows.length)}${sample ? " в образце" : ""}</span>
         <button type="button" class="toolbar-btn" data-command="${action}-next" ${start + PAGE >= data.rows.length ? "disabled" : ""}>→</button></div>` : "");
   }
 
@@ -1160,9 +1255,9 @@ export class ImportWorkspace {
     const table = this.tables().find(item => item.id === this.editing)!;
     const body = el("source-table-body");
     const data = table.full ?? table.data;
-    const partial = this.isNative(table) && !table.full;
-    body.innerHTML = `<p class="import-note">${partial ? "Показан образец CSV. " : ""}Правки и очистка доступны в итоговой таблице.</p>` +
-      this.paged(withUniqueHeaders(data), this.sourcePage, "source", false);
+    const partial = this.isSample(table);
+    body.innerHTML = `<p class="import-note">${partial ? "Показан образец. Полный набор обрабатывается при расчёте диаграммы. " : ""}Правки и очистка доступны в итоговой таблице.</p>` +
+      this.paged(withUniqueHeaders(data), this.sourcePage, "source", false, partial);
   }
 
   private renderResult() {
@@ -1175,7 +1270,7 @@ export class ImportWorkspace {
         ? uniqueHeaders([...grouped.main.headers, ...grouped.extra.headers.filter((_, i) => i !== grouped.match.right)])
         : resultHeaders(recipe, data);
       const canCount = !grouped && recipe.mode === "append" && inputs.length > 1 &&
-        inputs.every(table => !this.isNative(table) || table.full);
+        inputs.every(table => !table.source.streamed && (!this.isNative(table) || table.full));
       const summary = canCount ? fmt.format(inputs.reduce((sum, table) => sum + data.get(table.id)!.rows.length, 0)) + " строк · " : "";
       body.innerHTML = `<div class="import-result-placeholder"><p>Собери предпросмотр, чтобы увидеть строки, которые пойдут в диаграммы.</p>
         ${(grouped || recipe.mode === "single" || inputs.length > 1) && headers.length
@@ -1207,7 +1302,7 @@ export class ImportWorkspace {
           `<li>Связь ${i + 1} · совпали ${fmt.format(reading.matched)} · без пары ${fmt.format(reading.unmatched)} · пустой ключ ${fmt.format(reading.empty)}${reading.multiple ? " · несколько пар " + fmt.format(reading.multiple) : ""}</li>`).join("")}</ul>` : ""}
         ${this.resultEditing ? cleanControls(data, this.resultClean, this.resultSort) : ""}
         ${Object.values(this.resultClean).some(Boolean) ? `<p class="import-note">Удалено при предпросмотре: пустых ${preview.removed.empty}, по типу ${preview.removed.invalid}, дублей ${preview.removed.duplicates}.</p>` : ""}
-        ${this.paged({ ...data, rows }, this.resultPage, "result", this.resultEditing)}`;
+        ${this.paged({ ...data, rows }, this.resultPage, "result", this.resultEditing, !preview.complete)}`;
       return;
     }
     if (native) {
@@ -1257,13 +1352,18 @@ export class ImportWorkspace {
   private editorClick(target: HTMLElement) {
     const command = target.closest<HTMLButtonElement>("button[data-command]")?.dataset.command;
     if (!command || this.prepareBusy) return;
-    if (command === "recommend" || command === "manual") {
+    if (command === "recommend-append" || command === "recommend" || command === "manual") {
       if (!this.mayRebuild()) return;
       this.suggested = command === "recommend";
       if (this.suggested) this.keepUnmatched = true;
+      if (command === "recommend-append") {
+        this.mode = "append";
+        this.selected = new Set(this.tables().filter(table => table.id !== this.base && table.data.columnCount).map(table => table.id));
+        this.mapping.clear();
+      }
       this.invalidate();
       this.renderEditor();
-      if (this.suggested) void this.build(false).then(() => {
+      if (command !== "manual") void this.build(false).then(() => {
         const result = el("prepare-result");
         result.focus({ preventScroll: true });
         result.scrollIntoView({ block: "nearest" });
@@ -1276,7 +1376,10 @@ export class ImportWorkspace {
         this.mergeDirectory = { id: directory.id, name: directory.name };
         this.mergeDirty = true;
         this.renderEditor();
-      }).catch(error => { this.status.textContent = (error as Error).message; });
+      }).catch(error => {
+        this.status.textContent = (error as Error).message;
+        reportIssue("SIFT_MERGE_DIRECTORY", "Выбор рабочей папки", error);
+      });
     }
     else if (command === "materialize") void this.materialize();
     else if (command === "rename-columns") this.openRenameDialog();
@@ -1343,6 +1446,7 @@ export class ImportWorkspace {
           result.merge.plan.columns = result.merge.plan.columns.map((column, i) => ({ ...column, name: headers[i] }));
         } catch (failure) {
           error.textContent = (failure as Error).message;
+          reportIssue("SIFT_MERGE_RENAME", "Переименование столбцов", failure);
           return;
         } finally { apply.disabled = false; }
       }
@@ -1383,6 +1487,7 @@ export class ImportWorkspace {
       this.status.textContent = "";
     } catch (error) {
       this.status.textContent = (error as Error).message;
+      reportIssue("SIFT_MERGE_EDIT", "Подготовка таблицы к редактированию", error);
     } finally {
       this.setPrepareBusy(false);
     }

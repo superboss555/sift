@@ -187,6 +187,10 @@ export class BusinessChartRenderer {
     const skipped = data.skipped ? ` · Пропущено: ${count.format(data.skipped)}` : "";
     this.summary = data.valid ? `Учтено строк: ${count.format(data.valid)}${skipped}`
       : `Нет подходящих данных${skipped}`;
+    if (mode === "trend" && s.aggregation === "sum" && data.valid) {
+      const sum = [...data.groups.values()].reduce((total, group) => total + group.total, 0);
+      if (Number.isFinite(sum)) this.summary += " · Сумма " + nf.format(sum);
+    }
     this.hover = undefined;
     const ranking = isRankingMode(mode) ? rankedCategories(data, s) : undefined;
     const columns = mode === "ranking-columns";
@@ -207,11 +211,15 @@ export class BusinessChartRenderer {
     const h = this.canvas.clientHeight;
     if (w <= 0 || h <= 0) return;
     const dpr = window.devicePixelRatio || 1;
-    this.canvas.width = Math.round(w * dpr);
-    this.canvas.height = Math.round(h * dpr);
+    const width = Math.round(w * dpr), height = Math.round(h * dpr);
+    if (this.canvas.width !== width || this.canvas.height !== height) {
+      this.canvas.width = width;
+      this.canvas.height = height;
+    }
     const ctx = this.canvas.getContext("2d");
     if (!ctx) return;
-    ctx.scale(this.canvas.width / w, this.canvas.height / h);
+    ctx.setTransform(width / w, 0, 0, height / h, 0, 0);
+    ctx.clearRect(0, 0, w, h);
     if (!data.valid) {
       this.canvas.setAttribute("aria-label", this.summary);
       this.info.textContent = this.summary;

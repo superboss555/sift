@@ -1063,6 +1063,11 @@ tr:hover {
 .chart-progress-details > p { margin: 0; font: inherit; color: inherit; }
 .chart-progress-details > p:empty { display: none; }
 .chart-progress-details > p + p { margin-top: 3px; }
+.chart-progress-details > .native-card-status,
+.chart-progress-details > .business-chart-info {
+  block-size: 2.7em;
+  overflow: hidden;
+}
 
 /* ============================================================
    СТРАНИЦА 2: РАБОЧИЙ LAYOUT
@@ -2100,6 +2105,22 @@ tr:hover {
 .dataset-modal-item.file.disabled:hover {
   background: transparent;
 }
+.dataset-modal-item.file.is-loaded {
+  background: #eaf7ee;
+  cursor: default;
+}
+.dataset-modal-item.file .dataset-modal-name {
+  margin-left: auto;
+}
+.dataset-modal-loaded {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: #d2efdb;
+  color: #1c6338;
+  font-size: 12px;
+  font-weight: 650;
+}
 .dataset-modal-empty {
   padding: 24px;
   text-align: center;
@@ -2930,6 +2951,7 @@ tr:hover {
   aspect-ratio: 1;
   margin: 4px auto;
 }
+.sift-pies [hidden] { display: none; }
 
 .sift-pie-legend {
   list-style: none;

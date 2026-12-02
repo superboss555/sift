@@ -1,7 +1,7 @@
-import "./styles.css";
+import { reportIssue, requestJson, SiftError } from "./lib/diagnostics.js";
 import "./monitor.js";
 import {
-  selectNative, selectMerged, scheduleNative, cancelNativeCard,
+  selectNative, selectMerged, scheduleNative, cancelNativeCard, listSavedMerges, nativeAvailable, saveMergedLayout,
   stopNative, showNativeToolbar, type NativePreview, type NativeSnapshot, type ChartRequest,
 } from "./native-stream.js";
 import { ImportWorkspace, nativeData, type PreparedSelection } from "./import-ui.js";
@@ -304,15 +304,16 @@ let preparedKey: string | undefined;
 const statusLineEl = document.getElementById("status-line")!;
 const nativeRedraw = new Map<string, { redraw(): void; stop(): void }>();
 
-async function applyPreparedImport(result: PreparedSelection) {
+async function applyPreparedImport(result: PreparedSelection, restoredMerge?: Awaited<ReturnType<typeof selectMerged>>) {
   const namesChanged = preparedKey === result.key && currentData?.headers.some((header, index) => header !== result.data.headers[index]);
   if (preparedKey !== result.key) {
+    if (nativePreview?.merged && vizScreenInitialized) await persistVizState();
     const previous = !currentData && result.native?.columns.length === result.data.columnCount ? await loadVizState() : null;
     const legacyLayout = previous?.fileName === result.data.fileName && !previous.workspaceId ? previous : null;
     let nextNative: NativePreview | undefined;
     if (result.merge) {
       stopNative();
-      nextNative = await selectMerged(result.merge.id);
+      nextNative = restoredMerge ?? await selectMerged(result.merge.id);
       await saveMergedSession(nextNative.id, result.data, result.key);
     } else if (result.native) {
       const { id, active, header, delimiter, columns } = result.native;
@@ -335,8 +336,9 @@ async function applyPreparedImport(result: PreparedSelection) {
     nativePreview = nextNative;
     nativeColumns = result.native ? new Set(result.native.columns) : undefined;
     vizScreenInitialized = false;
-    if (legacyLayout) {
-      reopenWorkspace({ ...legacyLayout, workspaceOpen: true });
+    const layout = restoredMerge?.layout ?? legacyLayout;
+    if (layout) {
+      reopenWorkspace({ ...layout, workspaceOpen: true });
       return;
     }
   } else if (namesChanged) {
@@ -379,6 +381,7 @@ interface BrowserItem {
   name: string;
   type: "dir" | "file";
   path: string;
+  fileKey?: string;
 }
 interface BrowserResponse {
   path: string;
@@ -389,6 +392,53 @@ let browserCurrentPath = "";
 let browserNavigation = 0;
 const browserSelected = new Map<string, { path: string; name: string }>();
 const browserConfirm = document.getElementById("dataset-import-confirm") as HTMLButtonElement;
+const savedMerges = document.getElementById("saved-merges") as HTMLDetailsElement;
+const savedMergesList = document.getElementById("saved-merges-list")!;
+const mergeDate = new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium", timeStyle: "short" });
+
+void nativeAvailable.then(available => { savedMerges.hidden = !available; });
+savedMerges.addEventListener("toggle", async () => {
+  if (!savedMerges.open) return;
+  savedMergesList.textContent = "Загрузка…";
+  try {
+    const items = await listSavedMerges();
+    savedMergesList.innerHTML = items.map(item => `
+      <div class="import-saved-merge">
+        <div><strong>${escapeHtml(item.sources.join(" · "))}</strong>
+          ${item.charts.length ? `<p class="import-note">${escapeHtml(item.charts.join(" · "))}</p>` : ""}
+          <p class="import-note">${item.columns} столбцов · ${mergeDate.format(item.lastUsed)}</p></div>
+        <button type="button" class="toolbar-btn" data-saved-merge="${escapeHtml(item.id)}">Открыть</button>
+      </div>`).join("") || '<p class="import-note">Сохранённых сборок пока нет.</p>';
+  } catch (error) {
+    savedMergesList.textContent = (error as Error).message;
+    reportIssue("SIFT_MERGE_LIST", "Открытие списка сборок", error);
+  }
+});
+savedMergesList.addEventListener("click", async event => {
+  const button = (event.target as Element).closest<HTMLButtonElement>("[data-saved-merge]");
+  if (!button) return;
+  const buttons = savedMergesList.querySelectorAll("button");
+  buttons.forEach(item => { item.disabled = true; });
+  try {
+    if (nativePreview?.merged && nativePreview.id === button.dataset.savedMerge) {
+      await selectMerged(nativePreview.id);
+      openVisualization();
+      return;
+    }
+    const merged = await selectMerged(button.dataset.savedMerge!, true);
+    const data: ParsedData = {
+      ...nativeData(merged, true, ","),
+      columnTypes: merged.plan.columns, rows: merged.preview.rows.map(row => row.values),
+    };
+    const key = "merge:" + merged.id;
+    imports.restoreMerge(data, key, merged.id, merged.plan, merged.preview);
+    await applyPreparedImport({ data, key, merge: { id: merged.id, plan: merged.plan, preview: merged.preview, restored: true } }, merged);
+  } catch (error) {
+    imports.showError((error as Error).message, error, "Открытие сохранённой сборки");
+  } finally {
+    buttons.forEach(item => { item.disabled = false; });
+  }
+});
 
 function updateBrowserConfirm() {
   browserConfirm.disabled = browserSelected.size === 0;
@@ -423,11 +473,10 @@ async function navigateBrowser(dir: string) {
 
   let data: BrowserResponse;
   try {
-    const res = await fetch(`/api/list-files?dir=${encodeURIComponent(dir)}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    data = (await res.json()) as BrowserResponse;
+    data = await requestJson<BrowserResponse>(`/api/list-files?dir=${encodeURIComponent(dir)}`);
   } catch (err) {
     if (navigation !== browserNavigation) return;
+    reportIssue("SIFT_PROJECT_LIST", "Открытие папки проекта", err);
     datasetModalList.innerHTML = `
       <div class="dataset-modal-empty">
         Не удалось открыть папку: ${escapeHtml((err as Error).message)}
@@ -437,6 +486,10 @@ async function navigateBrowser(dir: string) {
 
   if (navigation !== browserNavigation) return;
   browserCurrentPath = data.path;
+  for (const item of data.items) {
+    if (imports.isProjectFileLoaded(item.path, item.fileKey)) browserSelected.delete(item.path);
+  }
+  updateBrowserConfirm();
 
   if (data.items.length === 0) {
     datasetModalList.innerHTML = `<div class="dataset-modal-empty">Папка пуста</div>`;
@@ -456,14 +509,17 @@ async function navigateBrowser(dir: string) {
           </div>`;
       }
       const ok = allowedExt.test(it.name);
+      const loaded = imports.isProjectFileLoaded(it.path, it.fileKey);
       return `
-        <label class="dataset-modal-item file ${ok ? "" : "disabled"}"
+        <label class="dataset-modal-item file ${loaded ? "is-loaded" : ok ? "" : "disabled"}"
              data-type="file"
              data-path="${escapeHtml(it.path)}"
              data-name="${escapeHtml(it.name)}"
-             ${ok ? "" : 'title="Формат не поддерживается"'}>
-          <input type="checkbox" ${ok ? "" : "disabled"} ${browserSelected.has(it.path) ? "checked" : ""}>
+             ${loaded ? 'title="Этот файл уже добавлен в предпросмотр"' : ok ? "" : 'title="Формат не поддерживается"'}>
+          <input type="checkbox" aria-label="${escapeHtml(it.name + (loaded ? ", уже загружен" : ""))}"
+              ${ok && !loaded ? "" : "disabled"} ${loaded || browserSelected.has(it.path) ? "checked" : ""}>
           <span class="dataset-modal-name">${escapeHtml(it.name)}</span>
+          ${loaded ? '<span class="dataset-modal-loaded">Уже загружен</span>' : ""}
         </label>`;
     })
     .join("");
@@ -477,6 +533,7 @@ async function navigateBrowser(dir: string) {
         return;
       }
       const checkbox = el.querySelector<HTMLInputElement>("input")!;
+      if (checkbox.disabled) return;
       checkbox.addEventListener("change", () => {
         if (checkbox.checked) browserSelected.set(path, { path, name: el.dataset.name! });
         else browserSelected.delete(path);
@@ -526,7 +583,8 @@ async function restoreSession() {
       currentFileName = session.fileName;
       preparedKey = session.preparedKey ?? "merge:" + merged.id;
       imports.restoreMerge(currentData, preparedKey, merged.id, merged.plan, merged.preview);
-      if (layout && (layout.workspaceOpen !== undefined || layout.cards.length)) reopenWorkspace(layout);
+      const mergedLayout = merged.layout && (!layout || merged.layout.savedAt > layout.savedAt) ? merged.layout : layout;
+      if (mergedLayout && (mergedLayout.workspaceOpen !== undefined || mergedLayout.cards.length)) reopenWorkspace(mergedLayout);
       return;
     }
     if (session.nativeId) {
@@ -549,7 +607,7 @@ async function restoreSession() {
     imports.restore(nativeSourceData ?? currentData, file, nativePreview, preparedKey, session.columns, session.preparedFile, session.columnNames);
     if (layout && (layout.workspaceOpen !== undefined || layout.cards.length)) reopenWorkspace(layout);
   } catch (err) {
-    imports.showError("Не удалось восстановить сеанс: " + (err as Error).message);
+    imports.showError("Не удалось восстановить сеанс: " + (err as Error).message, err, "Восстановление сеанса");
   } finally {
     statusLineEl.textContent = restorationHint;
   }
@@ -1478,13 +1536,14 @@ function scheduleSaveVizState() {
   }, 400);
 }
 
-async function persistVizState() {
+async function persistVizState(saveToServer = true) {
   const state = collectVizState();
   if (!state) return;
   try {
-    await saveVizState(state);
+    const merge = saveToServer && nativePreview?.merged && nativePreview.id === state.workspaceId ? nativePreview : undefined;
+    await Promise.all([saveVizState(state), merge && saveMergedLayout(merge.id, state)]);
   } catch (err) {
-    console.warn("[viz] не удалось сохранить состояние:", err);
+    reportIssue("SIFT_WORKSPACE_SAVE", "Сохранение рабочего поля", err);
   }
 }
 
@@ -1747,12 +1806,7 @@ const GUIDE_PADDING = 8;
 // ТРЕКЕР ПРОГРЕССА ОБРАБОТКИ
 // ============================================================
 //
-// Один run на карточку. Индикатор в тулбаре переключается так:
-//   1) Если активная карточка имеет run — её прогресс и её время.
-//   2) Иначе, если есть активные обработки — суммарный прогресс
-//      и время с начала самой ранней обработки.
-//   3) Иначе — время последней завершённой, 100%.
-//   4) Когда runs пусты — тулбар скрыт.
+// Каждая карточка показывает свой расчёт. Тулбар объединяет расчёты карточек со всех листов.
 
 
 interface ProgressRun {
@@ -1817,6 +1871,7 @@ function registerProgressRun(runId: string, total: number, details?: HTMLElement
   track.className = "chart-progress-track";
   track.max = 100;
   track.setAttribute("aria-label", "Обработка данных карточки");
+  if (nativePreview?.merged) track.title = "Доля чтения исходников. Для Excel оценивается по строкам выбранных диапазонов.";
   footer.append(reading, track);
   if (details) {
     details.classList.add("chart-progress-details");
@@ -2424,7 +2479,7 @@ function addVizCard(vizId: string): VizCard | null {
           : "",
       topN: 0,
       showGrid: true,
-      precision: 0,
+      precision: pieMode(vizId) ? 2 : 0,
       buckets: isBuckets ? [makeDefaultBucket(0)] : [],
       bucketsShowName: true,
       renderMode: "grouped",
@@ -3908,7 +3963,7 @@ data-tooltip="Крайние значения диапазона входят в
     }
 
     renderSettingsContent(cardId);
-    try { redrawActive(card); } catch (e) { console.error("Redraw error:", e); }
+    try { redrawActive(card); } catch (e) { reportIssue("SIFT_CHART_RENDER", "Перерисовка диаграммы", e); }
     scheduleSaveVizState();
   });
 
@@ -4614,10 +4669,10 @@ function pieParamsHtml(card: VizCard, mode: PieMode) {
   return `
     <div class="settings-block">
       <h5 class="settings-block-title">Параметры</h5>
-      <label class="settings-field">Категорий отдельно
+      <label class="settings-field">Максимум отдельных категорий
         <input class="settings-input" data-pie-top type="number" min="1" max="12" value="${topN}" />
       </label>
-      <p class="settings-hint">Оставшиеся категории объединяются в один сектор.</p>
+      <p class="settings-hint">Категории сверх лимита объединяются в сектор «Другое». Строки без категории в секторы не входят.</p>
       <label class="settings-field">Подписи секторов
         <select class="settings-select" data-pie-label>
           ${options.map(([key, label]) => `<option value="${key}" ${labels === key ? "selected" : ""}>${label}</option>`).join("")}
@@ -5058,8 +5113,11 @@ function nativeExtraDrawer(card: VizCard, spec: NonNullable<ChartRequest["extra"
     const groups = aggregate.groups;
     const valid = groups.reduce((count, group) => count + group[2], 0);
     const skipped = aggregate.missing + snapshot.invalidWidth;
-    const note = (aggregate.omitted ? " · Сверх лимита категорий: " + format.format(aggregate.omitted) : "")
-      + (skipped ? " · Пропущено " + format.format(skipped) : "");
+    const omitted = aggregate.omitted ? " · Сверх лимита категорий: " + format.format(aggregate.omitted) : "";
+    const note = omitted + (kind === "pie-count"
+      ? (aggregate.missing ? " · Без категории " + format.format(aggregate.missing) : "")
+        + (snapshot.invalidWidth ? " · Строк с неверным числом полей " + format.format(snapshot.invalidWidth) : "")
+      : skipped ? " · Пропущено " + format.format(skipped) : "");
     if (pie && pieRenderer) {
       const data: PieData = { groups: new Map(), skipped };
       for (const [name, category, , value] of groups) {
@@ -5241,7 +5299,7 @@ function startNativeCard(card: VizCard, restart: boolean): boolean {
   const content = document.createElement("div");
   content.className = "native-card-plot" + (mode === "trend" || mode === "scatter" ? " business-chart" : "");
   body.replaceChildren(content);
-  registerProgressRun(card.id, nativePreview.merged ? 0 : nativePreview.fileBytes, details);
+  registerProgressRun(card.id, nativePreview.fileBytes, details);
   let latest: NativeSnapshot | undefined;
   let histogramRenderer: HistogramRenderer | undefined;
   let barRenderer: BarChartRenderer | undefined;
@@ -5268,7 +5326,7 @@ function startNativeCard(card: VizCard, restart: boolean): boolean {
     if (!latest || !content.clientWidth || !content.clientHeight) return;
     if (drawExtra) {
       const note = drawExtra(latest);
-      info.textContent = nativeCardProgress(latest) + note;
+      info.title = info.textContent = nativeCardProgress(latest) + note;
       return;
     }
     const h = latest.histogram;
@@ -5340,6 +5398,7 @@ function startNativeCard(card: VizCard, restart: boolean): boolean {
   const observer = new ResizeObserver(redraw);
   observer.observe(content);
   nativeRedraw.set(card.id, { redraw, stop: () => observer.disconnect() });
+  const merged = Boolean(nativePreview?.merged);
   scheduleNative(card.id, id, args, message => {
     if (message.type === "snapshot") {
       latest = message;
@@ -5347,28 +5406,46 @@ function startNativeCard(card: VizCard, restart: boolean): boolean {
       const run = progressRuns.get(card.id);
       if (run && message.elapsedMs !== undefined) run.startedAt = performance.now() - message.elapsedMs;
       if (message.done) finishProgressRun(card.id);
-      info.textContent = nativeCardProgress(message)
+      if (message.checkpointFailed) reportIssue("SIFT_CHART_CHECKPOINT", "Сохранение расчёта " + settings.title,
+        "Не удалось записать контрольную точку.", "warn");
+      info.title = info.textContent = nativeCardProgress(message)
         + (message.histogram ? " · Вне диапазона " + (message.histogram.above + message.histogram.below).toLocaleString("ru-RU")
           + " · Без числа " + message.histogram.missing.toLocaleString("ru-RU") : "");
       redraw();
+    } else if (message.type === "recovering") {
+      info.title = info.textContent = message.message;
     } else if (message.type === "error") {
-      info.textContent = message.message;
+      const code = message.code ?? "SIFT_CHART_CALCULATION";
+      reportIssue(code, "Расчёт «" + settings.title + "»", new SiftError({
+        code, message: message.message, reference: message.reference,
+      }));
+      info.title = info.textContent = code + " · " + message.message;
       finishProgressRun(card.id, "error");
+      if (merged) {
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "toolbar-btn";
+        retry.textContent = "Продолжить расчёт";
+        retry.addEventListener("click", () => syncCardVisual(card), { once: true });
+        details.append(retry);
+      }
     } else if (message.type === "cancelled") {
       info.textContent = "Измените поле или параметры для нового расчёта.";
       finishProgressRun(card.id, "cancelled");
     }
-  }, restart);
+  }, restart, merged);
   return true;
 }
 
 function nativeCardProgress(message: NativeSnapshot) {
+  const checkpoint = message.checkpointFailed ? " · Не удалось сохранить ход расчёта" : "";
   if (message.mergeProgress && !message.done) {
-    const { stage, bytes } = message.mergeProgress;
+    const { stage, bytes, resumedRows } = message.mergeProgress;
     const text = stage === "indexing" ? "Подготовка соединения" : stage === "sorting" ? "Сортировка итоговых строк" :
       stage === "charts" ? "Расчёт диаграммы" : "Чтение источников";
     return text + " · " + message.rows.toLocaleString("ru-RU") + " строк · " +
-      (bytes / 1024 ** 2).toLocaleString("ru-RU", { maximumFractionDigits: 1 }) + " МиБ обработано";
+      (bytes / 1024 ** 2).toLocaleString("ru-RU", { maximumFractionDigits: 1 }) + " МиБ обработано"
+      + (resumedRows ? " · Восстановлено строк " + resumedRows.toLocaleString("ru-RU") : "") + checkpoint;
   }
   if (message.mergeProgress?.final) {
     const { removed, joins } = message.mergeProgress.final;
@@ -5376,10 +5453,9 @@ function nativeCardProgress(message: NativeSnapshot) {
     if (joins.length === 1) text.push("совпали " + joins[0].matched.toLocaleString("ru-RU"));
     const count = removed.empty + removed.invalid + removed.duplicates;
     if (count) text.push("удалено " + count.toLocaleString("ru-RU"));
-    return text.join(" · ");
+    return text.join(" · ") + checkpoint;
   }
-  return message.rows.toLocaleString("ru-RU") + " строк"
-    + (message.checkpointFailed ? " · Не удалось сохранить ход расчёта" : "");
+  return message.rows.toLocaleString("ru-RU") + " строк" + checkpoint;
 }
 
 function nativeRange(card: VizCard): [number, number] {
@@ -7927,7 +8003,7 @@ function runBoxPlotForCard(card: VizCard) {
         notch: card.settings.notch,
       });
     } catch (e) {
-      console.error(`[BoxPlot ${card.id}] redraw draw():`, e);
+      reportIssue("SIFT_CHART_RENDER", "Отрисовка боксплота " + card.id, e);
     }
   };
 
@@ -8350,7 +8426,7 @@ function runGroupedBoxPlotForCard(card: VizCard) {
         notch: card.settings.notch,
       });
     } catch (e) {
-      console.error(`[GroupedBoxPlot ${card.id}] redraw draw():`, e);
+      reportIssue("SIFT_CHART_RENDER", "Отрисовка группового боксплота " + card.id, e);
     }
   };
 
@@ -8918,7 +8994,7 @@ window.addEventListener("sift:renderer-updated", (e) => {
 // ============================================================
 
 const imports = new ImportWorkspace(applyPreparedImport);
-void restoreSession();
+export const initialRestore = restoreSession();
 
 // Сохраняем состояние визуализаций при закрытии вкладки.
 // IndexedDB-операции могут не успеть завершиться, но дебаунс обычно
@@ -8928,5 +9004,5 @@ window.addEventListener("beforeunload", () => {
     window.clearTimeout(saveVizTimer);
     saveVizTimer = null;
   }
-  void persistVizState();
+  void persistVizState(false);
 });

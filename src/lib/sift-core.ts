@@ -1,3 +1,4 @@
+import { reportIssue } from "./diagnostics.js";
 import createSiftCore, {
   type SiftCoreModule,
   type HistogramChunkResult,
@@ -115,7 +116,7 @@ export function runProgressiveHistogram(
 
       rafId = requestAnimationFrame(step);
     } catch (err) {
-      console.error("[sift-core] ошибка прогрессивной гистограммы:", err);
+      reportIssue("SIFT_WASM_HISTOGRAM", "Расчёт гистограммы", err);
     }
   })();
 
@@ -163,23 +164,10 @@ export function runProgressiveBarChart(
 
       // ---- Проверка: модуль собран с HEAP32? ----
       if (!core.HEAP32) {
-        console.error(
-          "%c[sift-core] WASM собран БЕЗ HEAP32.\n" +
-            "Пересоберите модуль командой:\n" +
-            "  em++ cpp/sift_core.cpp -O2 -o src/wasm/sift_core.js ^\n" +
-            "    -lembind -s MODULARIZE=1 -s EXPORT_ES6=1 -s ENVIRONMENT=web ^\n" +
-            "    -s ALLOW_MEMORY_GROWTH=1 -s EXPORTED_RUNTIME_METHODS=HEAPF64,HEAP32",
-          "color:#dc2626;font-weight:bold",
-        );
-        return;
+        throw new Error("В сборке ядра WASM отсутствует HEAP32. Пересоберите ядро командой npm run wasm.");
       }
       if (typeof core.initBarChart !== "function") {
-        console.error(
-          "%c[sift-core] в WASM нет функции initBarChart. " +
-            "Скорее всего модуль не пересобран после правок C++.",
-          "color:#dc2626;font-weight:bold",
-        );
-        return;
+        throw new Error("В сборке ядра WASM отсутствует initBarChart. Пересоберите ядро командой npm run wasm.");
       }
 
       const { catIndices, values, numCategories, onProgress, onDone } = opts;
@@ -216,7 +204,7 @@ export function runProgressiveBarChart(
         if (cancelled) return;
         const state = core.processBarChartChunk(handle, chunkPerFrame);
         if (!state) {
-          console.warn("[sift-core] processBarChartChunk вернул null");
+          reportIssue("SIFT_WASM_BAR", "Расчёт линейчатой диаграммы", "Ядро WASM не вернуло результат.");
           return;
         }
         onProgress(state);
@@ -232,11 +220,7 @@ export function runProgressiveBarChart(
 
       rafId = requestAnimationFrame(step);
     } catch (err) {
-      console.error(
-        "%c[sift-core] ошибка прогрессивного bar chart:",
-        "color:#dc2626;font-weight:bold",
-        err,
-      );
+      reportIssue("SIFT_WASM_BAR", "Расчёт линейчатой диаграммы", err);
     }
   })();
 
@@ -346,7 +330,7 @@ export function runProgressiveGroupedHistogram(
 
       rafId = requestAnimationFrame(step);
     } catch (err) {
-      console.error("[sift-core] ошибка группированной гистограммы:", err);
+      reportIssue("SIFT_WASM_GROUPED", "Расчёт группированного распределения", err);
     }
   })();
 
@@ -445,7 +429,7 @@ export function runProgressiveBucketedHistogram(
 
       rafId = requestAnimationFrame(step);
     } catch (err) {
-      console.error("[sift-core] ошибка bucketed histogram:", err);
+      reportIssue("SIFT_WASM_BUCKETS", "Расчёт распределения по диапазонам", err);
     }
   })();
 
@@ -536,7 +520,7 @@ export function runProgressiveBoxPlot(args: {
             CHUNK,
           ) as BoxPlotChunkResult;
         } catch (err) {
-          console.error("[boxplot] chunk error:", err);
+          reportIssue("SIFT_WASM_BOX_PLOT", "Расчёт боксплота", err);
           cleanupFn?.();
           cleanupFn = null;
           return;
@@ -555,7 +539,7 @@ export function runProgressiveBoxPlot(args: {
 
       rafId = requestAnimationFrame(step);
     } catch (err) {
-      console.error("[sift-core] ошибка box plot:", err);
+      reportIssue("SIFT_WASM_BOX_PLOT", "Расчёт боксплота", err);
     }
   })();
 

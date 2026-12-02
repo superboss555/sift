@@ -1,8 +1,9 @@
-import "./native-stream.css";
+import { reportIssue, requestJson, responseError, SiftError } from "./lib/diagnostics.js";
 import { formatBytes } from "./lib/memory.js";
 import type { PowerFallback } from "../server/native-power.js";
 import type { MergePlan, MergePreview, MergeProgress } from "./lib/merge-plan.js";
 import type { ParsedData } from "./lib/loader.js";
+import type { VizState } from "./lib/viz-storage.js";
 
 export interface NativePreview extends NativeImportFile {
   headers: string[];
@@ -45,11 +46,14 @@ export interface NativeSnapshot {
   trend?: { points: [number, number, number][]; missing: number };
   scatter?: { points: [number, number][]; missing: number; valid: number; domain: number[] };
 }
-type Message = NativeSnapshot | { type: "starting" | "cancelled" } | { type: "error"; message: string };
+type ScanError = { type: "error"; message: string; code?: string; reference?: string; retryable?: boolean };
+type Message = NativeSnapshot | { type: "starting" | "cancelled" } | ScanError | { type: "recovering"; message: string };
 interface Job {
   id: string;
   scan: string;
   update(message: Message): void;
+  fail(message: ScanError): void;
+  requested(): boolean;
   start: Promise<unknown>;
   latest?: NativeSnapshot;
 }
@@ -78,19 +82,16 @@ const powerKey = "sift-native-power";
 const pauseKey = "sift-native-paused";
 
 export const nativeAvailable = import.meta.env.DEV
-  ? fetch(base + "/available").then(r => r.json()).then(value => value.available === true, () => false)
+  ? requestJson<{ available: boolean }>(base + "/available").then(value => value.available === true, error => {
+    reportIssue("SIFT_NATIVE_AVAILABILITY", "Доступность локального ядра", error, "warn", false);
+    return false;
+  })
   : Promise.resolve(false);
 
 async function post<T>(path: string, body: object, keepalive = false, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(base + "/" + path, {
+  return requestJson<T>(base + "/" + path, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive, signal,
   });
-  if (!res.headers.get("content-type")?.includes("application/json")) {
-    throw new Error("Запустите SIFT через npm run dev.");
-  }
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.message);
-  return data;
 }
 
 export async function selectNative(source: "project" | "pick" | "repreview" | "restore" | "activate-import", options: {
@@ -110,7 +111,7 @@ export interface NativeImportFile {
 }
 
 export function pickImportFiles() {
-  return post<{ files: NativeImportFile[]; errors: { name: string; message: string }[] }>("import-picker", {});
+  return post<{ files: NativeImportFile[]; errors: { name: string; message: string; code: string; reference: string }[] }>("import-picker", {});
 }
 
 export function registerProjectImport(path: string) {
@@ -138,8 +139,8 @@ export function inspectImportWorkbook(source: NativeImportFile, options: {
 
 export async function previewMerge(id: string, plan: MergePlan, signal: AbortSignal, progress: (value: MergeProgress) => void) {
   const timer = window.setInterval(() => {
-    void fetch(base + "/merge-progress?id=" + encodeURIComponent(id), { signal })
-      .then(res => res.json()).then(progress).catch(() => {});
+    void requestJson<MergeProgress>(base + "/merge-progress?id=" + encodeURIComponent(id), { signal })
+      .then(progress).catch(error => reportIssue("SIFT_MERGE_PROGRESS", "Прогресс предпросмотра", error, "warn", false));
   }, 350);
   try {
     return await post<MergePreview>("merge-preview", { id, plan }, false, signal);
@@ -150,9 +151,17 @@ export async function previewMerge(id: string, plan: MergePlan, signal: AbortSig
 
 export async function selectMerged(id: string, restore = false) {
   await Promise.allSettled(closing);
-  const selection = await post<NativePreview & { plan: MergePlan; preview: MergePreview }>(restore ? "merge-restore" : "merge-activate", { id });
+  const selection = await post<NativePreview & { plan: MergePlan; preview: MergePreview; layout?: VizState }>(restore ? "merge-restore" : "merge-activate", { id });
   void refreshPowerProfile();
   return selection;
+}
+
+export async function listSavedMerges() {
+  return (await requestJson<{ items: { id: string; sources: string[]; charts: string[]; columns: number; lastUsed: number }[] }>(base + "/merge-list")).items;
+}
+
+export function saveMergedLayout(id: string, layout: VizState) {
+  return post<{ ok: boolean }>("merge-layout", { id, layout });
 }
 
 export function exportMergeUrl(id: string) {
@@ -165,13 +174,13 @@ export function renameMerge(id: string, names: string[]) {
 
 export async function readImportFile(source: NativeImportFile) {
   const res = await fetch(base + "/import-read?id=" + encodeURIComponent(source.id));
-  if (!res.ok) throw new Error((await res.json()).message);
+  if (!res.ok) throw await responseError(res);
   return new File([await res.blob()], source.name);
 }
 
 export async function loadSelectedFile(selected: { id: string; name: string }) {
   const res = await fetch(base + "/file?id=" + encodeURIComponent(selected.id));
-  if (!res.ok) throw new Error((await res.json()).message);
+  if (!res.ok) throw await responseError(res);
   return new File([await res.blob()], selected.name);
 }
 
@@ -359,8 +368,9 @@ async function refreshPowerProfile() {
     if (request !== profileRequest) return;
     dossier = info;
     showPowerRanges();
-  } catch {
+  } catch (error) {
     if (request === profileRequest && !dossier) dossierReading.textContent = "Характеристики устройства недоступны.";
+    if (request === profileRequest) reportIssue("SIFT_NATIVE_PROFILE", "Чтение характеристик устройства", error, "warn", !dossier);
   }
 }
 
@@ -406,6 +416,7 @@ form.addEventListener("submit", async event => {
     if (testing && id) setPaused(id, false);
   } catch (error) {
     powerStatus.textContent = (error as Error).message;
+    reportIssue("SIFT_NATIVE_SETTINGS", "Применение настроек мощности", error);
     return;
   } finally {
     applyButton.disabled = false;
@@ -490,19 +501,26 @@ function reportPower(workerQuota?: number) {
     : "Замеры памяти процессов CSV пока недоступны.";
   const states: Record<string, string> = { paused: "Пауза", "ram-brake": "Защита ОЗУ",
     "cpu-brake": "Защита ЦП", "memory-headroom": "Ожидание свободной ОЗУ", recovering: "Восстановление", "auto-reducing": "Снижение темпа",
-    "telemetry-unavailable": "Щадящий режим", manual: "Ручной", auto: "Авто", merge: "Объединение таблиц", memory: "Ожидание свободной ОЗУ" };
+    "telemetry-unavailable": "Щадящий режим", manual: "Ручной", auto: "Авто", merge: "Объединение таблиц",
+    "merge-csv": "Объединение · прямое чтение CSV", memory: "Ожидание свободной ОЗУ" };
+  const recentPortion = jobs.size === 1 && power.reason === "merge-csv" && power.batchRows
+    ? " · последняя порция " + number.format(power.batchRows) + " строк" : "";
   powerReading.textContent = (power.simulated ? "Симуляция" : "Реальное устройство") + " · "
     + (states[power.reason] ?? power.reason) + " · ЦП " + (power.cpu?.toFixed(1) ?? "—")
     + "% · ОЗУ " + (power.ram ?? "—") + "% · квота " + number.format(quota)
     + " · активных расчётов " + jobs.size + " · рабочих слотов " + totalWorkers + " · "
     + number.format(totalBudget) + " МиБ бюджет · до " + number.format(bufferBudget) + " МиБ на пакеты · до "
-    + number.format(maxPart) + " строк/порцию · " + rate;
+    + number.format(maxPart) + " строк/порцию" + recentPortion + " · " + rate;
 }
 
 function release(card: string, job: Job) {
   if (jobs.get(card) !== job) return;
   jobs.delete(card);
-  const request = job.start.then(() => post("cancel", { id: job.id, scan: job.scan }, true)).catch(() => {});
+  const stop = () => {
+    if (job.requested()) return post("cancel", { id: job.id, scan: job.scan }, true)
+      .catch(error => reportIssue("SIFT_NATIVE_CANCEL", "Остановка расчёта", error, "warn", false));
+  };
+  const request = job.start.then(stop, stop);
   closing.add(request);
   retiring.set(card, request);
   void request.finally(() => {
@@ -521,6 +539,13 @@ function connect(id: string) {
   catch { paused = false; }
   const events = new EventSource(base + "/events?id=" + encodeURIComponent(id));
   stream = events;
+  events.addEventListener("diagnostic", event => {
+    if (events !== stream) return;
+    const issue = JSON.parse(event.data);
+    if ([...jobs.values()].some(job => issue.scans.includes(job.scan))) {
+      reportIssue(issue.code, issue.operation, new SiftError(issue), "warn");
+    }
+  });
   events.addEventListener("power-fallback", event => {
     if (events !== stream) return;
     const fallback = JSON.parse(event.data) as PowerFallback;
@@ -552,47 +577,76 @@ function connect(id: string) {
     for (const [card, job] of jobs) {
       if (job.scan !== message.scan) continue;
       try {
+        if (message.type === "error") {
+          job.fail(message);
+          break;
+        }
         job.update(message);
         if (message.type === "snapshot") job.latest = message;
-        const done = message.type === "error" || message.type === "cancelled"
+        const done = message.type === "cancelled"
           || (message.type === "snapshot" && message.done);
         if (done) release(card, job);
         if (message.type === "snapshot" && !done) reportPower(message.workerQuota);
       } catch (error) {
-        job.update({ type: "error", message: (error as Error).message });
-        release(card, job);
+        reportIssue("SIFT_CHART_RENDER", "Обновление диаграммы", error);
+        job.fail({ type: "error", code: "SIFT_CHART_RENDER", message: (error as Error).message });
       }
       break;
     }
   };
   events.onerror = () => {
-    if (events !== stream || events.readyState !== EventSource.CLOSED) return;
-    for (const [card, job] of jobs) {
-      job.update({ type: "error", message: "Связь с ядром прервалась. Выберите файл заново." });
-      release(card, job);
+    if (events !== stream) return;
+    if (events.readyState !== EventSource.CLOSED) {
+      reportIssue("SIFT_NATIVE_EVENTS", "Связь с ядром", "Соединение прервалось. Браузер подключается снова.", "warn");
+      return;
     }
     stream = undefined;
+    for (const job of [...jobs.values()]) {
+      job.fail({ type: "error", code: "SIFT_NATIVE_EVENTS", message: "Не удалось восстановить связь с ядром. Откройте исходные данные заново." });
+    }
   };
 }
 
 export function scheduleNative(
-  card: string, id: string, args: ChartRequest, update: Job["update"], restart = false,
+  card: string, id: string, args: ChartRequest, update: Job["update"], restart = false, merged = false,
 ) {
   cancelNativeCard(card);
   connect(id);
-  const scan = crypto.randomUUID();
-  const start = (retiring.get(card) ?? Promise.resolve()).then(() => {
-    if (jobs.get(card)?.scan !== scan) throw new Error("Расчёт заменён.");
-    return post("start", { id, scan, card, paused, restart, ...args, ...resources });
-  });
-  const job: Job = { id, scan, update, start };
-  jobs.set(card, job);
-  syncButtons();
-  void start.catch(error => {
-    if (jobs.get(card) !== job) return;
-    update({ type: "error", message: error.message });
-    release(card, job);
-  });
+  const maxRestarts = 2;
+  function launch(attempt = 0, latest?: NativeSnapshot) {
+    const scan = crypto.randomUUID();
+    let requested = false;
+    const start = (retiring.get(card) ?? Promise.resolve()).then(async () => {
+      if (attempt) await new Promise(resolve => window.setTimeout(resolve, attempt * 1000));
+      if (jobs.get(card)?.scan !== scan) throw new Error("Расчёт заменён.");
+      requested = true;
+      return post("start", { id, scan, card, paused, restart: attempt === 0 && restart, ...args, ...resources });
+    });
+    const job: Job = { id, scan, update, start, latest, requested: () => requested, fail(message) {
+      if (jobs.get(card) !== job) return;
+      if (merged && message.retryable && attempt < maxRestarts) {
+        const text = message.message + " Продолжаем с контрольной точки (" + (attempt + 1) + " из " + maxRestarts + ").";
+        update({ type: "recovering", message: text });
+        reportIssue("SIFT_NATIVE_RETRY", "Восстановление расчёта", new SiftError({
+          code: message.code ?? "SIFT_NATIVE_RETRY", message: text, reference: message.reference,
+        }), "warn");
+        release(card, job);
+        launch(attempt + 1, job.latest);
+      } else {
+        update(message);
+        release(card, job);
+      }
+    } };
+    jobs.set(card, job);
+    syncButtons();
+    void start.catch(error => {
+      const issue = error instanceof SiftError ? error.issue : { message: (error as Error).message };
+      const retryable = error instanceof SiftError &&
+        (error.issue.code === "SIFT_HTTP_JSON" || error.status === 0 || [502, 503, 504].includes(error.status));
+      job.fail({ type: "error", ...issue, retryable });
+    });
+  }
+  launch();
 }
 
 export function cancelNativeCard(card: string) {
@@ -629,11 +683,18 @@ pauseButton.addEventListener("click", async () => {
     setPaused(id, next);
   } catch (error) {
     powerStatus.textContent = (error as Error).message;
+    reportIssue("SIFT_NATIVE_PAUSE", "Пауза или возобновление расчёта", error);
   } finally {
     changingPause = false;
     syncButtons();
   }
 });
 // The server can save a running scan after the tab disconnects.
-window.addEventListener("pagehide", () => stream?.close());
+function disconnectNativeEvents() {
+  const previous = stream;
+  stream = undefined;
+  previous?.close();
+}
+window.addEventListener("beforeunload", disconnectNativeEvents);
+window.addEventListener("pagehide", disconnectNativeEvents);
 

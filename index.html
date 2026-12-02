@@ -4,11 +4,23 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/png" sizes="64x64" href="./src/assets/sift-icon.png" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <link rel="stylesheet" href="/src/monitor.css" />
+    <link rel="stylesheet" href="/src/native-stream.css" />
+    <link rel="stylesheet" href="/src/import.css" />
+    <link rel="stylesheet" href="/src/diagnostics.css" />
+    <style>.page:not(.active), #startup-issue[hidden] { display: none; }</style>
     <title>SIFT — Прогрессивная визуализация больших данных</title>
   </head>
   <body style="height: 100%; margin: 0">
+    <aside id="startup-issue" role="status" hidden>
+      <strong>Не удалось открыть рабочее поле</strong>
+      <p></p>
+      <code>SIFT_UI_STARTUP</code>
+      <button type="button" class="toolbar-btn">Попробовать снова</button>
+    </aside>
     <!-- ==================== СТРАНИЦА 1: ЗАГРУЗКА ==================== -->
-    <div id="page-upload" class="page active">
+    <div id="page-upload" class="page active" inert>
       <header class="app-header">
         <h1>SIFT</h1>
         <div class="header-divider"></div>
@@ -37,6 +49,10 @@
         📁 Открыть датасеты из проекта
       </button>
 
+      <details id="saved-merges" class="import-panel import-saved-merges" hidden>
+        <summary>Сохранённые сборки</summary>
+        <div id="saved-merges-list" aria-live="polite"></div>
+      </details>
 
       <div id="status-line" class="status-line" role="status"></div>
       <div id="error" role="alert"></div>
@@ -108,7 +124,7 @@
           class="toolbar-progress"
           id="toolbar-progress"
           style="display: none"
-          title="Все запущенные карточки на всех листах, включая завершённые. Для потокового CSV прогресс считается по сумме прочитанных байтов всех расчётов."
+          title="Все запущенные карточки на всех листах, включая завершённые. При объединении процент учитывает чтение исходников каждой карточки. Для Excel доля оценивается по строкам выбранных диапазонов."
         >
           <div class="toolbar-progress-label">
             <strong>Общий прогресс</strong>
@@ -475,7 +491,7 @@
     </main>
     </section>
 
-<script type="module" src="/src/main.ts"></script>
+<script type="module" src="/src/bootstrap.ts"></script>
 
     <dialog id="native-disable-protection" class="native-power-dialog" aria-labelledby="native-disable-protection-title" aria-describedby="native-disable-protection-text">
       <h2 id="native-disable-protection-title">Отключить предохранитель ЦП?</h2>
